@@ -26,7 +26,6 @@ import { confirm, confirmThree } from './store/useConfirmStore';
 import { ListChecks } from 'lucide-react';
 import { FxPadOverlay } from './components/ui/FxPadOverlay';
 import { AutomixView } from './components/automix/AutomixView';
-import { findMixNext } from './engine/automixEngine';
 import { populateDefaultFxIfPadEmpty } from './utils/defaultSfx';
 import { UpdateModal } from './components/modals/UpdateModal';
 import { WhatsNewModal } from './components/modals/WhatsNewModal';
@@ -573,17 +572,31 @@ function App() {
                 // v1.15.37: in modalità MIX playClip stesso trasforma il passaggio in mix
                 const musicCol = columnsNow.find(c => c.type === 'music');
                 const clip = musicCol?.clips.find(c => c.id === data.clipId);
-                if (clip) void audio.playClip(clip);
+                if (!clip) return;
+                // v1.15.40: dal telefono PLAY vuol dire «fallo partire», non «cambia stato»
+                // (per fermare c'è stopClip). Un secondo tocco mentre il brano si sta
+                // ancora caricando prima ANNULLAVA il lancio (regola del doppio gesto,
+                // 1.4.9, pensata per il mouse): sul touch capita senza volerlo. E un
+                // brano con file mancante non parte: lo si scrive nel registro.
+                const log = useDebugStore.getState().log;
+                if (clip.isMissing) { log(`Remoto: PLAY ignorato — file mancante per "${clip.title || clip.name}"`, 'error'); return; }
+                // Già in onda (lo stato sul telefono era vecchio di un istante): PLAY non
+                // deve fermarlo. playClip su una clip attiva è un interruttore.
+                if (audio.activeClips[clip.id]) { log(`Remoto: PLAY ignorato — "${clip.title || clip.name}" è già in onda`, 'event'); return; }
+                if (audio.isClipLoading(clip.id)) { log(`Remoto: PLAY ignorato — "${clip.title || clip.name}" si sta già caricando`, 'event'); return; }
+                void audio.playClip(clip);
             } else if (data.name === 'mixNext') {
                 // v1.15.37: «PROSSIMO» dal telefono — mix sul brano dopo quello in onda
                 // (i file mancanti si saltano); nulla in onda → parte il primo brano.
-                const clips = columnsNow.find(c => c.type === 'music')?.clips ?? [];
-                const onAir = clips.find(c => audio.activeClips[c.id] && !audio.fadingClipIds.includes(c.id)) ?? null;
-                const next = findMixNext(clips, onAir?.id ?? null);
-                if (!next) { useDebugStore.getState().log('Remoto: PROSSIMO — fine scaletta', 'event'); return; }
-                useDebugStore.getState().log(`Remoto: PROSSIMO → "${next.title || next.name}"`, 'event');
-                if (onAir) void audio.automixTransition(onAir.id, next.id);
-                else void audio.playClip(next);
+                // v1.15.40: la decisione è nello store (requestMixNext), sullo stato vero
+                // del motore. Se un brano sta già per andare in onda il comando si
+                // ignora: prima il secondo tocco di un doppio tocco faceva partire il
+                // primo brano della scaletta sopra il mix, o annullava la partenza.
+                const r = audio.requestMixNext();
+                const log = useDebugStore.getState().log;
+                if (r.outcome === 'ignored') log('Remoto: PROSSIMO ignorato — un brano sta già per andare in onda', 'event');
+                else if (r.outcome === 'end') log('Remoto: PROSSIMO — fine scaletta', 'event');
+                else log(`Remoto: PROSSIMO → "${r.clip?.title || r.clip?.name}"`, 'event');
             } else if (data.name === 'mixOn' || data.name === 'mixOff') {
                 useDebugStore.getState().log(`Remoto: modalità MIX ${data.name === 'mixOn' ? 'accesa' : 'spenta'}`, 'event');
                 audio.setMixMode(data.name === 'mixOn');

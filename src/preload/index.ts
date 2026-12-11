@@ -53,7 +53,7 @@ if (process.contextIsolated) {
             },
             // v1.15.37: colonna Music + pad FX (il main valida la forma prima di inoltrarla in rete)
             publishRemoteState: (state: {
-                music: Array<{ id: string; name: string; isPlaying: boolean; fading?: boolean }>;
+                music: Array<{ id: string; name: string; isPlaying: boolean; fading?: boolean; missing?: boolean }>;
                 fx: Array<{ id: string; name: string; isPlaying: boolean; color?: string; missing?: boolean }>;
                 mix?: { on: boolean; nextId?: string; nextName?: string; nextMode?: string; last?: string };
             }) => ipcRenderer.send('remote-control:publish-state', state),
@@ -67,6 +67,8 @@ if (process.contextIsolated) {
                 return () => ipcRenderer.removeListener('remote-control:clients', subscription);
             },
             checkFilesExist: (paths: string[]) => ipcRenderer.invoke('check-files-exist', paths),
+            // v1.15.40: dimensione e data di modifica dei file (validità della durata misurata)
+            statFiles: (paths: string[]) => ipcRenderer.invoke('stat-files', paths),
             // v1.10.8 — libreria FX di default (CC0): copia in userData e ritorna i path
             restoreDefaultSfx: () => ipcRenderer.invoke('restore-default-sfx'),
 

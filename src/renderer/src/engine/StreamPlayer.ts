@@ -399,6 +399,10 @@ export class StreamPlayer implements IAudioPlayer {
         // v1.15.39: solo una durata misurata decodificando il file sostituisce quella
         // dell'elemento; quella dei metadati no (è proprio quella che può mentire).
         if (clip.durationDecoded && clip.duration > 0) this.measuredDuration = clip.duration;
+        // v1.15.40: una misura REVOCATA in modo esplicito (file cambiato sul disco e non
+        // più misurabile) riporta il lettore alla durata dell'elemento. Solo con `false`
+        // esplicito: un aggiornamento parziale senza il campo non tocca la misura.
+        else if (clip.durationDecoded === false) this.measuredDuration = 0;
         if (clip.introMarker !== undefined) this.introMarker = clip.introMarker;
         if (clip.outroMarker !== undefined) this.outroMarker = clip.outroMarker;
     }

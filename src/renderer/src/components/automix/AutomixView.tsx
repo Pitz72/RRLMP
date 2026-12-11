@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useProjectStore } from '../../store/useProjectStore';
 import { useAudioStore } from '../../store/useAudioStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
-import { assessCompatibility, autoTransitionLeadSec, findMixNext, remainingToEffectiveEndSec, AUTOMIX_BEAT_CHOICES } from '../../engine/automixEngine';
+import { assessCompatibility, autoTransitionLeadSec, findMixNext, findMixOnAir, remainingToEffectiveEndSec, AUTOMIX_BEAT_CHOICES } from '../../engine/automixEngine';
 import { toast } from '../../store/useToastStore';
 import { debugLog } from '../../store/useDebugStore';
 import { Square, X, Disc3, Music2, Play, Shuffle } from 'lucide-react';
@@ -52,6 +52,9 @@ const REASON_LABEL: Record<string, [string, string]> = {
     'no-beat-available': ['automix.reason.noBeatAvailable', 'aggancio non disponibile → crossfade classico'],
 };
 
+/** v1.15.40 — «Auto a fine brano»: quanti brani di fila provare se quello dopo non parte. */
+const AUTO_MAX_ATTEMPTS = 3;
+
 export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => {
     const { t } = useTranslation();
     const columns = useProjectStore(s => s.columns);
@@ -61,6 +64,8 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
     const playClip = useAudioStore(s => s.playClip);
     const automixTransition = useAudioStore(s => s.automixTransition);
     const lastAutomix = useAudioStore(s => s.lastAutomix);
+    // v1.15.40: passaggio in preparazione (l'entrante si sta caricando)
+    const mixInFlight = useAudioStore(s => s.mixInFlight);
     // v1.15.37: durata del mix scelta dall'operatore (corto 4 / medio 8 / lungo 16 beat)
     const automixBeats = useSettingsStore(s => s.automixBeats) ?? 8;
     const setAutomixBeats = useSettingsStore(s => s.setAutomixBeats);
@@ -69,6 +74,13 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
     // a vista aperta: chiudere la vista disattiva l'automazione (l'automix è
     // un'eccezione controllata alla filosofia NO automazione dello show).
     const [autoMode, setAutoMode] = useState(false);
+    // v1.15.40: chiudere la vista SPEGNE davvero l'automatismo. Il componente resta
+    // montato anche da chiuso, quindi l'interruttore restava acceso: riaprendo la
+    // vista (anche dal telefono, con «MIX acceso») i brani tornavano a mixarsi da
+    // soli senza che nessuno l'avesse chiesto.
+    useEffect(() => {
+        if (!isOpen) setAutoMode(false);
+    }, [isOpen]);
     // Anti re-trigger: una sola auto-transizione per clip in onda.
     const autoFiredRef = useRef<Set<string>>(new Set());
 
@@ -78,10 +90,19 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
 
     // Deck: "in onda" = clip Music attiva NON in fade-out di transizione (durante
     // il crossfade l'uscente è in fadingClipIds → il deck mostra subito l'entrante).
-    const currentClip = clips.find(c => activeClips[c.id] && !fadingClipIds.includes(c.id)) ?? null;
+    // v1.15.40: mentre l'entrante si carica l'uscente è già marcato «in uscita» e
+    // l'entrante non è ancora attivo. Prima in quell'istante il deck restava vuoto e
+    // al posto di TRANSIZIONE compariva START: il secondo clic di un doppio clic
+    // faceva partire il primo brano della scaletta sopra il mix. Ora, finché il
+    // passaggio è in preparazione, in onda resta l'uscente (è ancora lui che suona).
+    const currentClip = findMixOnAir(clips, id => !!activeClips[id], fadingClipIds, mixInFlight);
     // v1.15.37: il prossimo è il primo brano DOPO quello in onda con un file
     // (in una classifica veloce un file mancante si salta, non ferma la sequenza).
-    const nextClip = currentClip ? findMixNext(clips, currentClip.id) : null;
+    // v1.15.40: con un passaggio in preparazione il prossimo è il brano che sta entrando.
+    const incomingClip = mixInFlight && currentClip?.id === mixInFlight.from
+        ? clips.find(c => c.id === mixInFlight.to) ?? null
+        : null;
+    const nextClip = currentClip ? (incomingClip ?? findMixNext(clips, currentClip.id)) : null;
     const currentState = currentClip ? activeClips[currentClip.id] : null;
 
     // v1.15.39: durata dal lettore (che usa quella misurata decodificando il file,
@@ -95,15 +116,26 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
 
     // Reset dell'anti re-trigger quando non c'è più nulla in onda (nuovo giro di
     // playlist → le clip possono ri-transizionare in auto).
+    // v1.15.40: e quando in onda arriva un ALTRO brano, quello di prima torna
+    // disponibile. Prima il reset avveniva per caso a ogni passaggio (per un istante
+    // «non c'era nulla in onda»), ed era anche ciò che faceva ripartire a raffica un
+    // tentativo fallito. Ora che in quell'istante in onda resta l'uscente, il reset
+    // è esplicito: un brano che torna in onda più tardi può mixarsi di nuovo da solo.
+    const prevClipIdRef = useRef<string | null>(null);
+    const currentClipId = currentClip?.id ?? null;
     useEffect(() => {
-        if (!currentClip) autoFiredRef.current.clear();
-    }, [currentClip]);
+        const prev = prevClipIdRef.current;
+        if (prev && prev !== currentClipId) autoFiredRef.current.delete(prev);
+        if (!currentClipId) autoFiredRef.current.clear();
+        prevClipIdRef.current = currentClipId;
+    }, [currentClipId]);
 
     // AUTO A FINE BRANO: quando mancano (durata del fade + margine) secondi alla
     // fine effettiva, parte la STESSA transizione del pulsantone. Guardie: vista
     // aperta, auto ON, durata nota, prossimo presente e non mancante, one-shot per clip.
     useEffect(() => {
         if (!isOpen || !autoMode || !currentClip || !nextClip || nextClip.isMissing) return;
+        if (mixInFlight) return; // v1.15.40: un passaggio è già in preparazione
         if (currentDuration <= 0 || currentTime <= 0) return;
         if (autoFiredRef.current.has(currentClip.id)) return;
         // v1.15.39: anticipo diverso per mix a tempo (N beat + 2,5 s di margine per
@@ -115,13 +147,30 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
         if (remaining <= thresholdSec) {
             autoFiredRef.current.add(currentClip.id);
             debugLog(`Automix: AUTO-transizione a fine brano — ${currentClip.name} (-${remaining.toFixed(1)}s) → ${nextClip.name}`, 'event');
-            void automixTransition(currentClip.id, nextClip.id).then(result => {
-                if (result.mode === 'skipped') {
-                    toast(t('automix.autoTransitionSkipped', 'Auto-transizione non eseguita: {{v}}', { v: result.reason ?? t('automix.invalidState', 'stato non valido') }), 'warning');
+            // v1.15.40: se il brano successivo non parte (file illeggibile) si prova quello
+            // dopo, fino a AUTO_MAX_ATTEMPTS brani. Prima il tentativo era uno solo: il
+            // brano in onda arrivava alla fine e restava il silenzio, con l'automatismo
+            // acceso e altri brani buoni in scaletta.
+            const fromId = currentClip.id;
+            const first = nextClip;
+            void (async () => {
+                let candidate: typeof first | null = first;
+                for (let attempt = 0; attempt < AUTO_MAX_ATTEMPTS && candidate; attempt++) {
+                    const result = await automixTransition(fromId, candidate.id);
+                    if (result.mode !== 'skipped' || result.superseded) return;
+                    if (!result.startFailed) {
+                        toast(t('automix.autoTransitionSkipped', 'Auto-transizione non eseguita: {{v}}', { v: result.reason ?? t('automix.invalidState', 'stato non valido') }), 'warning');
+                        return;
+                    }
+                    const list = useProjectStore.getState().columns.find(c => c.type === 'music')?.clips ?? [];
+                    const after: typeof first | null = findMixNext(list, candidate.id);
+                    debugLog(`Automix: ${candidate.name} non parte — ${after ? `provo ${after.name}` : 'nessun altro brano in scaletta'}`, 'error');
+                    candidate = after;
                 }
-            });
+                toast(t('automix.autoNoPlayableNext', 'Auto a fine brano: nessun brano successivo riproducibile.'), 'warning');
+            })();
         }
-    }, [isOpen, autoMode, currentClip, nextClip, remaining, currentDuration, currentTime, automixTransition, automixBeats]);
+    }, [isOpen, autoMode, currentClip, nextClip, remaining, currentDuration, currentTime, automixTransition, automixBeats, mixInFlight]);
 
     if (!isOpen) return null;
 
@@ -137,7 +186,12 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
                 : t('automix.classicCrossfade', 'crossfade classico')))
         : '';
 
+    // v1.15.40: START, TRANSIZIONE e le righe della scaletta sono comandi «avanti»,
+    // non interruttori. Se un brano sta già per andare in onda (mix in preparazione o
+    // caricamento in corso) il secondo clic di un doppio clic non fa nulla: prima
+    // annullava la partenza o lanciava un altro brano.
     const handleStart = () => {
+        if (useAudioStore.getState().isMusicStartPending()) return;
         const first = clips.find(c => !c.isMissing);
         if (!first) return;
         void playClip(first);
@@ -145,8 +199,10 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
 
     const handleTransition = async () => {
         if (!currentClip || !nextClip) return;
+        if (useAudioStore.getState().isMusicStartPending()) return;
         const result = await automixTransition(currentClip.id, nextClip.id);
-        if (result.mode === 'skipped') {
+        // v1.15.40: un passaggio superato da STOP ALL non è un errore da segnalare.
+        if (result.mode === 'skipped' && !result.superseded) {
             toast(t('automix.transitionSkipped', 'Transizione non eseguita: {{v}}', { v: result.reason ?? t('automix.invalidState', 'stato non valido') }), 'warning');
         }
     };
@@ -157,6 +213,11 @@ export const AutomixView: React.FC<AutomixViewProps> = ({ isOpen, onClose }) => 
     const handlePick = (clipId: string) => {
         const clip = clips.find(c => c.id === clipId);
         if (!clip || clip.isMissing || activeClips[clip.id]) return;
+        // v1.15.40: il secondo clic sulla STESSA riga, mentre il brano si carica, non fa
+        // nulla (prima annullava il lancio). Una riga diversa passa: è una scelta precisa
+        // dell'operatore, e playClip decide (ignorata se c'è un mix da proteggere,
+        // eseguita se in onda non c'è più nulla).
+        if (useAudioStore.getState().isClipLoading(clip.id)) return;
         void playClip(clip);
     };
 

@@ -266,6 +266,26 @@ export function remainingToEffectiveEndSec(positionSec: number, durationSec: num
  * che abbia un file (in una classifica veloce un file mancante si salta, non
  * blocca la sequenza). Nulla in onda → il primo brano disponibile.
  */
+/**
+ * v1.15.40 — il brano «in onda» ai fini del mix: quello attivo e non in uscita.
+ * Mentre un passaggio è IN PREPARAZIONE (l'entrante si sta caricando) l'uscente è
+ * già marcato in uscita e l'entrante non è ancora attivo: in quell'intervallo il
+ * brano in onda è ancora l'uscente, che suona a volume pieno. Chi decide il
+ * «prossimo» senza questa regola (vista MIX, PROSSIMO dal telefono, stato mandato
+ * al telefono) vede «nulla in onda» e riparte dal primo brano della scaletta.
+ */
+export function findMixOnAir<T extends { id: string }>(
+    clips: T[],
+    isActive: (id: string) => boolean,
+    fadingIds: readonly string[],
+    mixInFlight: { from: string; to: string } | null | undefined
+): T | null {
+    const playing = clips.find((c) => isActive(c.id) && !fadingIds.includes(c.id));
+    if (playing) return playing;
+    if (!mixInFlight) return null;
+    return clips.find((c) => c.id === mixInFlight.from && isActive(c.id)) ?? null;
+}
+
 export function findMixNext<T extends { id: string; isMissing?: boolean }>(clips: T[], currentId: string | null): T | null {
     const start = currentId ? clips.findIndex((c) => c.id === currentId) + 1 : 0;
     if (currentId && start === 0) return null; // il brano in onda non è in scaletta

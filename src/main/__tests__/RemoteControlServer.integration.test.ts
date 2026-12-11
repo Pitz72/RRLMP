@@ -7,7 +7,7 @@ import * as http from 'http';
 import { WebSocket } from 'ws';
 import {
     startRemoteControlServer, stopRemoteControlServer, updateRemoteState,
-    changeRemotePin, getRemoteControlStatus, RemoteCommandName
+    changeRemotePin, getRemoteControlStatus, RemoteCommandName, COMMAND_MAX_AGE_MS
 } from '../RemoteControlServer';
 
 const PIN = '482913';
@@ -169,7 +169,10 @@ describe('Controllo Remoto — server reale', () => {
         await phone.next('state');
 
         phone.send({ type: 'ping', t: 123.5 });
-        expect(await phone.next('pong')).toEqual({ type: 'pong', t: 123.5 });
+        // v1.15.40: il pong porta anche l'orologio della regia (per datare i comandi)
+        const pong = await phone.next('pong');
+        expect(pong).toEqual({ type: 'pong', t: 123.5, st: expect.any(Number) });
+        expect(Math.abs((pong.st as number) - Date.now())).toBeLessThan(2000);
 
         // stato invariato → nessuna trasmissione; stato cambiato → trasmesso
         updateRemoteState(STATE);
@@ -181,6 +184,55 @@ describe('Controllo Remoto — server reale', () => {
         updateRemoteState(STATE);
         await phone.next('state');
 
+        phone.ws.close();
+        await phone.closed;
+    });
+
+    it('v1.15.40 — comando arrivato in ritardo: scartato, non eseguito fuori tempo', async () => {
+        const phone = new Phone();
+        expect((await phone.auth(PIN)).ok).toBe(true);
+        await phone.next('state');
+        commands.length = 0;
+
+        // rimasto in coda 5 secondi nel telefono (Wi-Fi bloccato): la pagina lo ha già dato per perso
+        phone.send({ type: 'command', name: 'fxTrigger', clipId: 'fx1', seq: 1, at: Date.now() - 5000 });
+        expect(await phone.next('ack')).toEqual({ type: 'ack', seq: 1, name: 'fxTrigger', clipId: 'fx1', ok: false, error: 'expired' });
+        phone.send({ type: 'command', name: 'stopAll', seq: 2, at: Date.now() - COMMAND_MAX_AGE_MS - 50 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 2, ok: false, error: 'expired' });
+        expect(commands).toEqual([]);
+
+        // appena partito: eseguito. Anche con l'orologio stimato un po' avanti, o senza data
+        // (pagina non ancora sincronizzata o di una versione precedente).
+        phone.send({ type: 'command', name: 'fxTrigger', clipId: 'fx1', seq: 3, at: Date.now() - 100 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 3, ok: true });
+        phone.send({ type: 'command', name: 'fxTrigger', clipId: 'fx1', seq: 4, at: Date.now() + 400 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 4, ok: true });
+        phone.send({ type: 'command', name: 'fxTrigger', clipId: 'fx1', seq: 5 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 5, ok: true });
+        phone.send({ type: 'command', name: 'fxTrigger', clipId: 'fx1', seq: 6, at: 'ieri' });
+        expect(await phone.next('ack')).toMatchObject({ seq: 6, ok: true });
+        expect(commands).toHaveLength(4);
+
+        phone.ws.close();
+        await phone.closed;
+    });
+
+    it('v1.15.40 — brano Music con file mancante: PLAY rifiutato, STOP sempre accettato', async () => {
+        const phone = new Phone();
+        expect((await phone.auth(PIN)).ok).toBe(true);
+        await phone.next('state');
+        updateRemoteState({ ...STATE, music: [{ id: 'm1', name: 'Brano 1', isPlaying: false }, { id: 'm2', name: 'Senza file', isPlaying: true, fading: true, missing: true }] });
+        const st = await phone.next('state');
+        // un file mancante non può risultare in onda né in uscita
+        expect(st.music).toEqual([{ id: 'm1', name: 'Brano 1', isPlaying: false }, { id: 'm2', name: 'Senza file', isPlaying: false, missing: true }]);
+        commands.length = 0;
+        phone.send({ type: 'command', name: 'playClip', clipId: 'm2', seq: 1 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 1, ok: false, error: 'file-missing' });
+        phone.send({ type: 'command', name: 'stopClip', clipId: 'm2', seq: 2 });
+        expect(await phone.next('ack')).toMatchObject({ seq: 2, ok: true });
+        expect(commands).toEqual([{ name: 'stopClip', clipId: 'm2' }]);
+        updateRemoteState(STATE);
+        await phone.next('state');
         phone.ws.close();
         await phone.closed;
     });

@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { IAudioPlayer } from '../engine/AudioPlayer.interface';
 import { StreamPlayer } from '../engine/StreamPlayer';
 import { AudioClip, PlayoutLogEntry, TransitionType } from '../types';
-import { planTransition, incomingSeekForPhase } from '../engine/automixEngine';
+import { planTransition, incomingSeekForPhase, findMixNext, findMixOnAir } from '../engine/automixEngine';
 import AudioContextManager from '../engine/AudioContextManager';
 import { debugLog } from './useDebugStore';
 import { useProjectStore } from './useProjectStore';
@@ -58,13 +58,32 @@ interface AudioStore {
     // v1.10.23 (Automix Fase C2): transizione richiesta dalla Automix Section —
     // beat-match se il piano lo consente, altrimenti crossfade classico (Fase D).
     // Ritorna l'esito per la telemetria/toast della vista.
-    automixTransition: (fromClipId: string, toClipId: string) => Promise<{ mode: 'beatmatched' | 'classic' | 'skipped'; reason?: string }>;
+    // v1.15.40: `superseded` = il passaggio è stato superato mentre aspettava (STOP ALL,
+    // o abbandonato perché fermo). Non è un errore da mostrare all'operatore.
+    // `startFailed` = il brano entrante non è partito (file illeggibile, caricamento
+    // annullato): chi ha chiesto il passaggio può provare con un altro brano.
+    automixTransition: (fromClipId: string, toClipId: string) => Promise<{ mode: 'beatmatched' | 'classic' | 'skipped'; reason?: string; superseded?: boolean; startFailed?: boolean }>;
     /** v1.15.37 — MODALITÀ MIX (vista MIX aperta): ogni passaggio MANUALE da un
      *  brano Music all'altro (clic, tasto, MIDI, telefono) diventa un mix. */
     mixMode: boolean;
     setMixMode: (on: boolean) => void;
     /** v1.15.37 — esito dell'ultimo mix (per la vista MIX e il telefono). */
     lastAutomix: { mode: 'beatmatched' | 'classic' | 'skipped'; reason?: string; from: string; to: string; at: number } | null;
+    /** v1.15.40 — passaggio IN PREPARAZIONE: il brano entrante si sta caricando e
+     *  quello uscente è già marcato «in uscita». In questa finestra (decine o centinaia
+     *  di millisecondi) nessun brano Music risulta «in onda»: chi decide cosa fare da
+     *  quel dato (vista MIX, PROSSIMO dal telefono) deve guardare qui. null = nessuno. */
+    mixInFlight: { from: string; to: string } | null;
+    /** v1.15.40 — true se un brano Music sta per andare in onda: un mix in
+     *  preparazione o un caricamento in volo. Un secondo comando «avanti» in questo
+     *  istante (doppio tocco, doppio clic) va ignorato, non eseguito due volte. */
+    isMusicStartPending: () => boolean;
+    /** v1.15.40 — questa clip ha un caricamento in volo (lanciata, non ancora in onda). */
+    isClipLoading: (clipId: string) => boolean;
+    /** v1.15.40 — «PROSSIMO» (telefono): mix sul brano dopo quello in onda, i file
+     *  mancanti si saltano; nulla in onda → parte il primo. Ignorato se un brano sta
+     *  già per andare in onda. La decisione sta qui, sullo stato vero del motore. */
+    requestMixNext: () => { outcome: 'ignored' | 'end' | 'mix' | 'start'; clip?: AudioClip };
     stopAll: () => void;
     setMicActive: (active: boolean) => void;
     // v1.4.7 (#14): riallinea il player di una clip GIÀ in onda alle impostazioni
@@ -341,6 +360,22 @@ const clearTransitionTimeout = (clipId: string) => {
 // _rateRampTimers: rampe di rientro del playbackRate a 1.0 (piano B.5) per clipId;
 // si auto-fermano se la clip esce da activeClips (stop manuale / STOP ALL).
 let _automixInFlight = false;
+// v1.15.40 — FINESTRA DI CARICAMENTO (audit 2026-12-11). Mentre l'entrante di un mix
+// si carica, l'uscente è già in fadingClipIds e l'entrante non è ancora in
+// activeClips: per il resto del programma «non c'è nulla in onda». Un secondo
+// comando in quell'istante faceva partire il primo brano della scaletta sopra il
+// mix, o due brani insieme. Le guardie che seguono chiudono la finestra.
+//  - _automixSeq: numero del passaggio corrente. STOP ALL lo avanza e libera subito
+//    lo stato: il `finally` di un passaggio superato non tocca quello nuovo.
+//  - LOAD_GUARD_MS: le guardie valgono per un tempo limitato. Un caricamento che non
+//    torna mai (disco di rete fermo) non deve lasciare la colonna Music sorda ai
+//    comandi: oltre questa soglia il passaggio è considerato fermo e il primo
+//    comando che arriva lo abbandona (abortStaleMix) prima di essere eseguito.
+let _automixSeq = 0;
+let _automixStartedAt = 0;
+let _musicLoadStartedAt = 0;
+const LOAD_GUARD_MS = 8000;
+const isMixLoading = (): boolean => _automixInFlight && (Date.now() - _automixStartedAt) < LOAD_GUARD_MS;
 const AUTOMIX_RATE_RAMP_PER_SEC = 0.001; // 0.1%/s — inudibile; delta tipico 3% → ~30s
 const _rateRampTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const clearRateRamp = (clipId: string) => {
@@ -646,6 +681,24 @@ export const useAudioStore = create<AudioStore>((set, get) => {
         }, 100);
     }
 
+    // v1.15.40 — un passaggio «in preparazione» da più di LOAD_GUARD_MS è fermo: il
+    // caricamento dell'entrante non è mai tornato (disco di rete bloccato, unità in
+    // pausa). Lo si abbandona: l'uscente torna un normale brano in onda (era solo
+    // marcato, la dissolvenza non era partita), il caricamento appeso viene
+    // invalidato, e il passaggio superato — se mai si risveglia — trova un numero di
+    // passaggio diverso e non tocca più nulla.
+    const abortStaleMix = (why: string): void => {
+        const stale = get().mixInFlight;
+        _automixSeq++;
+        _automixInFlight = false;
+        if (stale) playRunIds.delete(stale.to);
+        set(state => ({
+            mixInFlight: null,
+            fadingClipIds: stale ? state.fadingClipIds.filter(id => id !== stale.from) : state.fadingClipIds,
+        }));
+        debugLog(`Automix: passaggio in preparazione abbandonato — ${why}`, 'error');
+    };
+
     return {
         activeClips: {},
         onAirStartTime: null,
@@ -657,6 +710,30 @@ export const useAudioStore = create<AudioStore>((set, get) => {
         mixMode: false,
         setMixMode: (on: boolean) => set({ mixMode: !!on }),
         lastAutomix: null,
+        mixInFlight: null,
+        isMusicStartPending: () => {
+            if (isMixLoading()) return true;
+            if ((Date.now() - _musicLoadStartedAt) >= LOAD_GUARD_MS) return false;
+            const active = get().activeClips;
+            for (const id of playRunIds.keys()) {
+                if (!active[id] && getColumnForClip(id) === 'col-music') return true;
+            }
+            return false;
+        },
+        isClipLoading: (clipId: string) => playRunIds.has(clipId) && !get().activeClips[clipId],
+        requestMixNext: () => {
+            if (get().isMusicStartPending()) return { outcome: 'ignored' as const };
+            const clips = useProjectStore.getState().columns.find(c => c.type === 'music')?.clips ?? [];
+            const st = get();
+            // Con un passaggio fermo oltre la soglia l'uscente è ancora marcato in uscita:
+            // resta lui il brano in onda (vedi findMixOnAir), non «nessuno».
+            const onAir = findMixOnAir(clips, id => !!st.activeClips[id], st.fadingClipIds, st.mixInFlight);
+            const next = findMixNext(clips, onAir?.id ?? null);
+            if (!next) return { outcome: 'end' as const };
+            if (onAir) void get().automixTransition(onAir.id, next.id);
+            else void get().playClip(next);
+            return { outcome: onAir ? 'mix' as const : 'start' as const, clip: next };
+        },
 
         playClip: async (clipArg: AudioClip, velocityGain?: number, opts?: { machine?: boolean }) => {
             const currentStore = get();
@@ -715,6 +792,33 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 return;
             }
 
+            // v1.15.40 — MIX IN PREPARAZIONE. L'entrante di un mix si sta caricando: un
+            // altro brano Music lanciato a mano in questo istante non trovava «nessuno in
+            // onda» (l'uscente è già marcato in uscita, l'entrante non è ancora attivo) e
+            // partiva per conto suo, sopra il mix. Ora il gesto viene ignorato: la
+            // finestra dura quanto il caricamento, e a mix avviato il comando successivo
+            // trova l'entrante in onda. Restano possibili: fermare un brano in onda
+            // (ramo qui sopra) e annullare l'entrante con un secondo gesto su di lui
+            // (ramo qui sotto, regola 1.4.9) — in quel caso l'uscente resta in onda.
+            // La protezione vale solo finché c'è un mix da proteggere: l'uscente ancora in
+            // onda e il caricamento partito da poco. Se l'uscente nel frattempo è finito o
+            // è stato fermato (caricamento lento, brano agli ultimi secondi) in onda non
+            // c'è più nulla: il brano che l'operatore lancia adesso è un soccorso e deve
+            // partire. Lo stesso se il caricamento è fermo da più di LOAD_GUARD_MS. In
+            // entrambi i casi il passaggio si abbandona e l'entrante appeso viene scartato.
+            if (!opts?.machine && columnId === 'col-music' && _automixInFlight) {
+                const pendingMix = get().mixInFlight;
+                const outgoingOnAir = !!pendingMix && !!get().activeClips[pendingMix.from];
+                if (isMixLoading() && outgoingOnAir) {
+                    if (!playRunIds.has(freshClip.id)) {
+                        debugLog(`AudioStore: PlayClip ignorato per ${freshClip.name} — un passaggio è in preparazione`, 'info');
+                        return;
+                    }
+                } else {
+                    abortStaleMix(outgoingOnAir ? 'il caricamento del brano entrante non è mai tornato' : 'il brano uscente non è più in onda');
+                }
+            }
+
             // v1.4.9 (#21): la clip non è ancora attiva ma ha un load IN VOLO (primo
             // click/hotkey/MIDI di pochi istanti fa): il secondo gesto OPERATORE annulla
             // il lancio. Prima veniva di fatto ignorato (il primo run veniva scartato dal
@@ -738,7 +842,9 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 const onAir = Object.values(currentStore.activeClips).find(ac =>
                     ac.clip.id !== freshClip.id
                     && getColumnForClip(ac.clip.id) === 'col-music'
-                    && !currentStore.fadingClipIds.includes(ac.clip.id)
+                    // v1.15.40: stato corrente, non la fotografia di inizio funzione —
+                    // abortStaleMix qui sopra può aver appena tolto il marcatore.
+                    && !get().fadingClipIds.includes(ac.clip.id)
                 );
                 if (onAir) {
                     debugLog(`AudioStore: MODALITÀ MIX — ${onAir.clip.name} → ${freshClip.name} (mix invece del taglio)`, 'event');
@@ -851,12 +957,32 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     .forEach(ac => {
                         currentStore.stopClip(ac.clip.id);
                     });
+
+                // v1.15.40: il conflitto vale anche per le clip della stessa colonna
+                // ancora IN CARICAMENTO. Prima erano invisibili (non sono in
+                // activeClips): due brani lanciati a mano a breve distanza andavano in
+                // onda insieme, a volume pieno. L'ultimo gesto dell'operatore vince: il
+                // caricamento precedente viene invalidato e scartato al suo ritorno
+                // (stesso meccanismo di stopClip, v1.4.9 #3). Solo per i gesti
+                // dell'operatore: un lancio macchina non annulla ciò che lui ha chiesto.
+                if (!opts?.machine) {
+                    for (const pendingId of Array.from(playRunIds.keys())) {
+                        if (pendingId === freshClip.id || get().activeClips[pendingId]) continue;
+                        if (getColumnForClip(pendingId) !== columnId) continue;
+                        // L'inserto della rotazione PRE-SHOW ha il suo stato (coda, ripresa):
+                        // scartarne il caricamento qui lo lascerebbe appeso. Resta com'era.
+                        if (pendingId === _activeInsertId) continue;
+                        playRunIds.delete(pendingId);
+                        debugLog(`AudioStore: caricamento di ${getFreshClipById(pendingId)?.name ?? pendingId} annullato — sostituito da ${freshClip.name}`, 'info');
+                    }
+                }
             }
 
             // GR-02 Fix: registra run-ID univoco prima del load asincrono.
             // v1.2.27 (NEW-LI-04): crypto.randomUUID per evitare collisioni rare su sessioni lunghe
             const runId = crypto.randomUUID();
             playRunIds.set(freshClip.id, runId);
+            if (columnId === 'col-music') _musicLoadStartedAt = Date.now(); // v1.15.40: vedi isMusicStartPending
 
             // v1.4.10 (#17): riusa il player precaricato se è proprio questa clip
             // (gapless senza buco di I/O). Altrimenti player nuovo come sempre.
@@ -889,6 +1015,16 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 // v0.13.2 — Helper per applicare la transizione corretta tra clip in sequenza.
                 // Legge il tipo di transizione dalla clip corrente (override) o dal default globale.
                 const applyTransitionAndPlayNext = (clipId: string) => {
+                    // v1.15.40 (audit 2026-12-11): questa clip sta già uscendo con un MIX,
+                    // o il mix che la porta fuori è in preparazione. La sua catena
+                    // play_next non deve scattare: negli ultimi secondi lanciava il brano
+                    // successivo della colonna sopra quello scelto dall'operatore, e la
+                    // risoluzione dei conflitti tagliava quest'ultimo. Mix riuscito →
+                    // marcatore «transizione già eseguita» (lo mette automixTransition);
+                    // mix ancora in preparazione → si esce soltanto: se poi l'entrante non
+                    // parte, il ripiego a fine brano (onEnded) fa proseguire la catena.
+                    if (_transitionFiredFor.has(clipId)) return;
+                    if (get().mixInFlight?.from === clipId) return;
                     // Live-edit: leggi nextAction/transitionType dal project store (valore corrente),
                     // con fallback allo snapshot dell'active clip se non più presente nel progetto.
                     const currentClip = getFreshClipById(clipId) ?? get().activeClips[clipId]?.clip;
@@ -1259,6 +1395,8 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 // caricamento) qualcun altro ha già deciso cosa fare: nessuna azione.
                 const isCurrentRun = playRunIds.get(freshClip.id) === runId;
                 if (isCurrentRun) playRunIds.delete(freshClip.id);
+                // v1.15.40: questa clip era l'entrante di un mix in preparazione?
+                const wasMixIncoming = _automixInFlight && get().mixInFlight?.to === freshClip.id;
                 const wasActiveInsert = _activeInsertId === freshClip.id;
 
                 // v1.4.8 (#2 rotazione): inserto fallito al load → recupero (coda/ripresa),
@@ -1280,7 +1418,11 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     // lanci della macchina — un clic dell'operatore non deve far partire
                     // altro — e mai per gli inserti, che hanno il loro recupero (sopra).
                     const live = getFreshClipById(freshClip.id) ?? freshClip;
-                    if (opts?.machine && !wasActiveInsert && live.nextAction === 'play_next' && !live.isLooping) {
+                    // v1.15.40: NON per l'entrante di un mix. Lì la premessa qui sopra non
+                    // vale: l'uscente è ancora in onda intatto (automixTransition toglie il
+                    // marcatore), e far partire il brano dopo lo taglierebbe di colpo. La
+                    // catena riprende da sola alla fine dell'uscente, se è in play_next.
+                    if (opts?.machine && !wasActiveInsert && !wasMixIncoming && live.nextAction === 'play_next' && !live.isLooping) {
                         const nextClip = resolvePreshowNext(live, getColumnForClip(freshClip.id));
                         if (nextClip && nextClip.id !== freshClip.id && !get().activeClips[nextClip.id]) {
                             debugLog(`AudioStore: Avanzamento dopo lancio fallito → ${nextClip.name}`, 'event');
@@ -1298,8 +1440,7 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 const duration = player.getDuration();
                 // Silence detection for PRE-SHOW is handled via IPC in MainGrid.tsx (handleNativeDrop).
                 // loadClip saves only the duration; trimStart/trimEnd come from the IPC result.
-                const trimStart = clip.trimStart || 0;
-                const trimEnd = clip.trimEnd || 0;
+                // (v1.15.40: i tagli si leggono più sotto, al momento di scrivere.)
 
                 // v0.16.4: estrai metadati ID3 (artist, title) se la clip è di tipo music
                 let artist: string | undefined;
@@ -1319,6 +1460,15 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 }
 
                 const { useProjectStore } = await import('./useProjectStore');
+                // v1.15.40: `clip` è la fotografia di quando loadClip è partito. Se nel
+                // frattempo l'analisi del silenzio ha già scritto tagli e durata misurata
+                // (import M3U: le due cose corrono insieme) qui si riscriveva sopra la
+                // durata dell'intestazione e si azzeravano i tagli, lasciando però
+                // `durationDecoded` acceso: una durata falsa creduta per sempre. Si
+                // legge lo stato corrente della clip ADESSO, dopo tutte le attese.
+                const live = getFreshClipById(clip.id) ?? clip;
+                const trimStart = live.trimStart || 0;
+                const trimEnd = live.trimEnd || 0;
                 useProjectStore.getState().updateClip(
                     // v1.15.35 (M1): la colonna REALE della clip. Ricavarla dal tipo
                     // ('asset' → col-assets) mandava a vuoto la scrittura per JINGLE e
@@ -1328,7 +1478,7 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     clip.id,
                     // v1.15.39: una durata misurata decodificando il file (durationDecoded)
                     // vince su quella dell'elemento audio, che riporta l'intestazione e può mentire.
-                    { ...(clip.durationDecoded ? {} : { duration }), trimStart, trimEnd, ...(artist !== undefined ? { artist } : {}), ...(title !== undefined ? { title } : {}) },
+                    { ...(live.durationDecoded ? {} : { duration }), trimStart, trimEnd, ...(artist !== undefined ? { artist } : {}), ...(title !== undefined ? { title } : {}) },
                     { runtime: true } // v1.15.18: durata e tag ID3 letti dal file, non modifiche dell'operatore
                 );
                 player.cleanup();
@@ -1468,6 +1618,10 @@ export const useAudioStore = create<AudioStore>((set, get) => {
             _sequencerTimeouts.forEach(h => clearTimeout(h));
             _sequencerTimeouts.clear();
             playRunIds.clear();
+            // v1.15.40: un mix in preparazione è annullato dallo stop. Lo stato si
+            // libera subito, senza aspettare il ritorno del caricamento.
+            _automixSeq++;
+            _automixInFlight = false;
             // v1.4.10 (#17): scarta l'eventuale player precaricato.
             discardPreloadedNext();
             // v1.4.8 (#10): azzera i marcatori "transizione già eseguita".
@@ -1480,7 +1634,7 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     ac.player.cleanup();
                 });
                 // Reset completo: mix, timer, preview e fading orphans
-                return { activeClips: {}, onAirStartTime: null, fadingClipIds: [], previewingClipIds: [] };
+                return { activeClips: {}, onAirStartTime: null, fadingClipIds: [], previewingClipIds: [], mixInFlight: null };
             });
         },
 
@@ -1553,13 +1707,34 @@ export const useAudioStore = create<AudioStore>((set, get) => {
         // cambia comportamento. Il piano (beat-match o fallback classico) viene
         // dal motore puro planTransition (engine/automixEngine.ts, Fase B+D).
         automixTransition: async (fromClipId: string, toClipId: string) => {
-            if (_automixInFlight) return { mode: 'skipped' as const, reason: i18n.t('automix.skipInFlight', 'transizione già in corso') };
+            if (_automixInFlight) {
+                if (isMixLoading()) return { mode: 'skipped' as const, reason: i18n.t('automix.skipInFlight', 'transizione già in corso') };
+                // v1.15.40: fermo da più di LOAD_GUARD_MS, non blocca i passaggi successivi
+                abortStaleMix('il caricamento del brano entrante non è mai tornato');
+            }
             // v1.15.37: esito memorizzato per la vista MIX e per il telefono (anche
             // quando il passaggio non avviene: l'operatore deve saperlo).
             const remember = <R extends { mode: 'beatmatched' | 'classic' | 'skipped'; reason?: string }>(r: R): R => {
                 set({ lastAutomix: { mode: r.mode, reason: r.reason, from: fromClipId, to: toClipId, at: Date.now() } });
                 return r;
             };
+            // v1.15.40: stato «passaggio in preparazione», visibile anche fuori di qui
+            // (mixInFlight) e protetto dal numero di passaggio (vedi _automixSeq).
+            const seq = ++_automixSeq;
+            const enterInFlight = (): void => {
+                _automixInFlight = true;
+                _automixStartedAt = Date.now();
+                set({ mixInFlight: { from: fromClipId, to: toClipId } });
+            };
+            const leaveInFlight = (): void => {
+                if (seq !== _automixSeq) return; // superato da STOP ALL: non è più affar nostro
+                _automixInFlight = false;
+                set({ mixInFlight: null });
+            };
+            // Passaggio superato mentre aspettava (STOP ALL, o abbandonato perché fermo):
+            // nel frattempo può esserne partito un altro, anche con lo stesso uscente.
+            // Qui non si tocca nulla — né fadingClipIds, né l'esito memorizzato.
+            const superseded = () => ({ mode: 'skipped' as const, superseded: true, reason: i18n.t('automix.skipInvalidState', 'stato non valido (uscente fermo, entrante già in onda o file mancante)') });
 
             // v1.15.37 (collaudo 2026-11-05): il brano scelto può essere quello che sta
             // ancora sfumando dal passaggio precedente (l'operatore torna indietro, o va
@@ -1568,7 +1743,7 @@ export const useAudioStore = create<AudioStore>((set, get) => {
             const targetFadingOut = get().activeClips[fromClipId] && get().activeClips[toClipId]
                 && get().fadingClipIds.includes(toClipId) && toClipId !== fromClipId;
             if (targetFadingOut) {
-                _automixInFlight = true;
+                enterInFlight();
                 try {
                     get().activeClips[toClipId]?.player.fadeTo(0, 40);
                     clearTransitionTimeout(toClipId);
@@ -1576,8 +1751,9 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     get().stopClip(toClipId);
                     set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== toClipId) }));
                 } finally {
-                    _automixInFlight = false;
+                    leaveInFlight();
                 }
+                if (seq !== _automixSeq) return superseded();
             }
 
             const fromState = get().activeClips[fromClipId];
@@ -1585,7 +1761,7 @@ export const useAudioStore = create<AudioStore>((set, get) => {
             if (!fromState || !toClip || toClip.isMissing || get().activeClips[toClipId]) {
                 return remember({ mode: 'skipped' as const, reason: i18n.t('automix.skipInvalidState', 'stato non valido (uscente fermo, entrante già in onda o file mancante)') });
             }
-            _automixInFlight = true;
+            enterInFlight();
             try {
                 const fromClip = getFreshClipById(fromClipId) ?? fromState.clip;
                 const fromPlayer = fromState.player;
@@ -1640,16 +1816,36 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                     // FALLBACK (Fase D): stessa sequenza del ramo crossfade di play_next.
                     const { crossfadeDuration } = useSettingsStore.getState();
                     debugLog(`Automix: TRANSIZIONE → crossfade classico (${plan.reason}) — ${fromClip.name} → ${toClip.name}, fade ${crossfadeDuration}ms`, 'event');
+                    // v1.15.40 (audit 2026-12-11): stesso ordine del ramo a tempo qui sotto.
+                    // Prima l'uscente veniva sfumato e messo in coda di stop PRIMA di sapere
+                    // se l'entrante sarebbe partito: con un file illeggibile, o un secondo
+                    // gesto che annullava il caricamento, restava il silenzio. Ora prima del
+                    // caricamento c'è solo il marcatore (serve a playClip per non tagliare
+                    // l'uscente); la dissolvenza si arma a entrante partito, e se non parte
+                    // l'uscente resta in onda com'era.
                     set(state => ({ fadingClipIds: [...state.fadingClipIds, fromClipId] }));
-                    fromPlayer.fadeTo(0, crossfadeDuration);
-                    clearTransitionTimeout(fromClipId);
-                    _transitionTimeouts.set(fromClipId, setTimeout(() => {
-                        _transitionTimeouts.delete(fromClipId);
-                        get().stopClip(fromClipId);
-                        set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
-                    }, crossfadeDuration + 200));
                     pendingCrossfadeFadeIn = crossfadeDuration;
                     await get().playClip(toClip, undefined, { machine: true });
+                    if (seq !== _automixSeq) return superseded();
+                    if (!get().activeClips[toClipId]) {
+                        set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
+                        debugLog(`Automix: partenza di ${toClip.name} fallita — crossfade annullato, uscente in onda`, 'error');
+                        return remember({ mode: 'skipped' as const, startFailed: true, reason: i18n.t('automix.skipStartFailed', 'partenza entrante fallita') });
+                    }
+                    // Dissolvenza e stop programmato solo se l'uscente è ancora QUELLO: se
+                    // è stato fermato mentre l'entrante si caricava non c'è nulla da
+                    // sfumare, e uno stop armato comunque fermerebbe il brano se l'operatore
+                    // lo rilancia nei secondi successivi.
+                    if (get().activeClips[fromClipId]?.player === fromPlayer) {
+                        fromPlayer.fadeTo(0, crossfadeDuration);
+                        clearTransitionTimeout(fromClipId);
+                        _transitionTimeouts.set(fromClipId, setTimeout(() => {
+                            _transitionTimeouts.delete(fromClipId);
+                            get().stopClip(fromClipId);
+                            set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
+                        }, crossfadeDuration + 200));
+                    }
+                    _transitionFiredFor.add(fromClipId); // v1.15.40: la catena dell'uscente è servita (vedi applyTransitionAndPlayNext)
                     return remember({ mode: 'classic' as const, reason: plan.reason });
                 }
 
@@ -1667,13 +1863,14 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 set(state => ({ fadingClipIds: [...state.fadingClipIds, fromClipId] }));
                 pendingCrossfadeFadeIn = fadeMs;
                 await get().playClip(toClip, undefined, { machine: true });
+                if (seq !== _automixSeq) return superseded(); // v1.15.40
                 const toState = get().activeClips[toClipId];
                 if (!toState) {
                     // Partenza fallita (load error ecc.): l'uscente resta in onda intatto —
                     // il fade non era ancora stato armato. MAI dead air per un tentativo di mix.
                     set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
                     debugLog(`Automix: partenza di ${toClip.name} fallita — transizione annullata, uscente in onda`, 'error');
-                    return remember({ mode: 'skipped' as const, reason: i18n.t('automix.skipStartFailed', 'partenza entrante fallita') });
+                    return remember({ mode: 'skipped' as const, startFailed: true, reason: i18n.t('automix.skipStartFailed', 'partenza entrante fallita') });
                 }
                 const toPlayer = toState.player;
                 toPlayer.setPlaybackRate?.(plan.rate);
@@ -1694,21 +1891,25 @@ export const useAudioStore = create<AudioStore>((set, get) => {
                 // salendo con il fade-in armato via pendingCrossfadeFadeIn) — rampe
                 // simmetriche, stessa struttura del crossfade esistente. Il marker
                 // fadingClipIds è già stato messo PRIMA di playClip (v1.10.26).
-                fromPlayer.fadeTo(0, fadeMs);
-                clearTransitionTimeout(fromClipId);
-                _transitionTimeouts.set(fromClipId, setTimeout(() => {
-                    _transitionTimeouts.delete(fromClipId);
-                    get().stopClip(fromClipId);
-                    set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
-                }, fadeMs + 200));
+                // v1.15.40: solo se l'uscente è ancora quello (vedi il ramo classico).
+                if (get().activeClips[fromClipId]?.player === fromPlayer) {
+                    fromPlayer.fadeTo(0, fadeMs);
+                    clearTransitionTimeout(fromClipId);
+                    _transitionTimeouts.set(fromClipId, setTimeout(() => {
+                        _transitionTimeouts.delete(fromClipId);
+                        get().stopClip(fromClipId);
+                        set(state => ({ fadingClipIds: state.fadingClipIds.filter(id => id !== fromClipId) }));
+                    }, fadeMs + 200));
+                }
 
                 // B.5: a uscente terminato, rientro graduale del rate a 1.0 (0.1%/s,
                 // inudibile) così i mix successivi non accumulano scostamento.
                 startRateRampBack(toClipId, fadeMs + 500);
 
+                _transitionFiredFor.add(fromClipId); // v1.15.40: vedi il ramo classico
                 return remember({ mode: 'beatmatched' as const });
             } finally {
-                _automixInFlight = false;
+                leaveInFlight();
             }
         },
 

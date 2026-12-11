@@ -304,6 +304,86 @@ describe('pagina del telefono — pad FX', () => {
         expect(commands(s).map((c) => [c.name, c.clipId])).toEqual([['playClip', 'm1'], ['stopClip', 'm2']]);
     });
 
+    // ---- v1.15.40 (audit 2026-12-11) ----
+    const release = (page: ReturnType<typeof openPage>, el: HTMLElement) => {
+        const W = page.dom.window as unknown as { PointerEvent: typeof MouseEvent };
+        el.dispatchEvent(new W.PointerEvent('pointerup', { bubbles: true } as MouseEventInit));
+    };
+
+    it('pressione lunga (oltre 0,8 s): al rilascio NON parte un secondo comando', () => {
+        vi.useFakeTimers();
+        current = openPage();
+        const { connect, pad, press, click, commands } = current;
+        const s = connect();
+        press(pad('Applausi'));
+        vi.advanceTimersByTime(2500);            // dito tenuto giù
+        release(current, pad('Applausi'));
+        click(pad('Applausi'));                  // il click che il browser manda al rilascio
+        expect(commands(s)).toHaveLength(1);
+    });
+
+    it('dito scivolato fuori dal pad (nessun click): il tocco successivo da tastiera funziona', () => {
+        vi.useFakeTimers();
+        current = openPage();
+        const { connect, pad, press, click, commands, doc } = current;
+        const s = connect();
+        press(pad('Applausi'));
+        release(current, doc.body);              // rilascio altrove: sul pad non arriva nessun click
+        vi.advanceTimersByTime(1000);
+        click(pad('Applausi'));                  // lettore di schermo / tastiera
+        expect(commands(s)).toHaveLength(2);
+    });
+
+    it('i comandi portano l\'ora di invio secondo l\'orologio della regia', () => {
+        current = openPage();
+        const { connect, pad, press, commands } = current;
+        const s = connect();
+        const ping = s.sent.filter((m) => m.type === 'ping').at(-1)!;
+        s.serverSend({ type: 'pong', t: ping.t, st: Date.now() + 10_000 }); // la regia è 10 s avanti
+        press(pad('Applausi'));
+        const cmd = commands(s)[0];
+        expect(typeof cmd.at).toBe('number');
+        expect(Math.abs((cmd.at as number) - (Date.now() + 10_000))).toBeLessThan(300);
+    });
+
+    it('senza una misura dell\'orologio (o con una risposta lenta) il comando parte senza data', () => {
+        current = openPage();
+        const { connect, pad, press, commands } = current;
+        const s = connect();
+        const ping = s.sent.filter((m) => m.type === 'ping').at(-1)!;
+        s.serverSend({ type: 'pong', t: (ping.t as number) - 2000, st: Date.now() + 10_000 }); // risposta dopo 2 s: stima inaffidabile
+        press(pad('Applausi'));
+        expect(commands(s)[0]).toEqual({ type: 'command', name: 'fxTrigger', seq: 1, clipId: 'fx1' });
+    });
+
+    it('comando scartato dalla regia perché arrivato tardi: segnalato come non arrivato', () => {
+        current = openPage();
+        const { connect, pad, press } = current;
+        const s = connect();
+        press(pad('Applausi'));
+        s.serverSend({ type: 'ack', seq: 1, ok: false, error: 'expired' });
+        expect(pad('Applausi').classList.contains('failed')).toBe(true);
+        expect(pad('Applausi').querySelector('.state')!.textContent).toBe('NON ARRIVATO');
+    });
+
+    it('scheda Musica: brano con file mancante — lo dice e non manda il PLAY', () => {
+        current = openPage();
+        const { connect, $, doc, click, commands } = current;
+        const s = connect(FX, [{ id: 'm1', name: 'Brano 1', isPlaying: false }, { id: 'm3', name: 'Senza file', isPlaying: false, missing: true }]);
+        click($('#tabMusic'));
+        const rows = Array.from(doc.querySelectorAll('#musicList .row')) as HTMLElement[];
+        expect(rows[0].classList.contains('missing')).toBe(false);
+        expect(rows[1].classList.contains('missing')).toBe(true);
+        expect(rows[1].querySelector('.miss-tag')!.textContent).toBe('FILE MANCANTE');
+        const btn = rows[1].querySelector('.act') as HTMLElement;
+        expect(btn.getAttribute('aria-disabled')).toBe('true');
+        expect(btn.getAttribute('aria-label')).toContain('file mancante');
+        click(btn);
+        expect(commands(s)).toEqual([]);
+        click(rows[0].querySelector('.act') as HTMLElement);
+        expect(commands(s).map((c) => [c.name, c.clipId])).toEqual([['playClip', 'm1']]);
+    });
+
     it('in inglese con un browser inglese', () => {
         current = openPage({ lang: 'en-US' });
         const { connect, pad, $ } = current;
@@ -439,7 +519,10 @@ describe('pagina del telefono — contrasto', () => {
             ['IN USCITA su riga', '#fbbf24', '#1b2230'],
             ['STOP su riga in uscita', '#f8fafc', '#252e3f'],
             ['ultimo passaggio a tempo', '#4ade80', '#0b0f17'],
-            ['ultimo passaggio classico', '#fbbf24', '#0b0f17']
+            ['ultimo passaggio classico', '#fbbf24', '#0b0f17'],
+            // v1.15.40 — brano Music con file mancante
+            ['FILE MANCANTE su riga', '#fca5a5', '#1b2230'],
+            ['PLAY su riga con file mancante', '#cbd5e1', '#252e3f']
         ];
         for (const [label, fg, bg] of pairs) {
             expect(contrast(fg, bg), label).toBeGreaterThanOrEqual(4.5);

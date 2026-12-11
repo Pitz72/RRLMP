@@ -28,9 +28,9 @@ import { SortableClip } from './SortableClip'; // New component
 import { Upload } from 'lucide-react';
 import { ClipSettingsModal } from '../modals/ClipSettingsModal';
 import { AudioClip, Column } from '../../types';
-import { decideSilenceUpdate, needsLegacyFingerprint, needsSilenceAnalysis } from '../../utils/silenceDetection';
+import { decideSilenceUpdate, durationMeasureState, needsLegacyFingerprint, needsSilenceAnalysis, resetImpossibleTrims, type FileStat } from '../../utils/silenceDetection';
 import { classifyBpmResult } from '../../utils/bpmDetection';
-import { assessCompatibility, findMixNext } from '../../engine/automixEngine';
+import { assessCompatibility, findMixNext, findMixOnAir } from '../../engine/automixEngine';
 import { useTranslation } from 'react-i18next';
 
 // Helper component for Drop Area (Column)
@@ -91,6 +91,8 @@ export const MainGrid: React.FC = () => {
     // v1.15.37: modalità MIX verso il telefono — brani in uscita, stato MIX, esito
     // dell'ultimo passaggio (valori stabili: nessun ridisegno a 10 Hz).
     const fadingIdsKey = useAudioStore((state) => state.fadingClipIds.join('|'));
+    // v1.15.40: passaggio in preparazione (vedi findMixOnAir), per lo stato mandato al telefono
+    const mixInFlightForRemote = useAudioStore((state) => state.mixInFlight);
     const mixMode = useAudioStore((state) => state.mixMode);
     const lastAutomix = useAudioStore((state) => state.lastAutomix);
     // Layout regia configurabile (v1.9.8) — colonne nascoste dalla board (globale).
@@ -185,20 +187,44 @@ export const MainGrid: React.FC = () => {
     // clip viene rianalizzata col rilevatore ai bordi. I tagli scritti dal vecchio
     // rilevatore vengono sostituiti (e il progetto risulta da salvare), quelli fatti a
     // mano restano: vedi decideSilenceUpdate in utils/silenceDetection.ts.
+    // v1.15.40 (audit 2026-12-11): la durata misurata vale finché il file è quello
+    // misurato. Prima di scegliere le clip da analizzare si legge la firma (dimensione
+    // e data di modifica) dei file che hanno già una durata misurata: se non coincide
+    // con quella salvata il file è cambiato sul disco e la clip va rimisurata. Le
+    // durate misurate dalla 1.15.39, che non salvava la firma, si rimisurano una volta.
+    // Vedi durationMeasureState in utils/silenceDetection.ts.
     useEffect(() => {
         if (!currentFilePath) return;
 
-        const runBatch = (colType: 'music' | 'preshow', setCount: React.Dispatch<React.SetStateAction<number>>, doneToastKey: string, doneToastFallback: string) => {
-            const col = useProjectStore.getState().columns.find(c => c.type === colType);
+        const readFileStats = async (paths: string[]): Promise<Map<string, FileStat>> => {
+            const map = new Map<string, FileStat>();
+            if (paths.length === 0 || !window.electron?.statFiles) return map;
+            try {
+                const res = await window.electron.statFiles(paths);
+                for (const st of res?.stats ?? []) map.set(st.path, { size: st.size, mtimeMs: st.mtimeMs });
+            } catch {
+                // Senza firma non c'è prova che il file sia cambiato: le durate restano valide.
+            }
+            return map;
+        };
+
+        const runBatch = async (colType: 'music' | 'preshow', setCount: React.Dispatch<React.SetStateAction<number>>, doneToastKey: string, doneToastFallback: string) => {
+            const firstCol = useProjectStore.getState().columns.find(c => c.type === colType);
             const tag = `AutoSilence[${colType}]`;
-            if (!col) {
+            if (!firstCol) {
                 if (colType === 'preshow') debugLog(`${tag} load: nessuna colonna con type="preshow" trovata nel progetto`, 'error');
                 return;
             }
-            const colId = col.id;
+            const colId = firstCol.id;
+            const stats = await readFileStats(firstCol.clips.filter(c => !c.isMissing && c.durationDecoded && !!c.path).map(c => c.path));
+            // Durante l'attesa può essere stato aperto un altro progetto: questo giro non vale più.
+            if (useProjectStore.getState().currentFilePath !== currentFilePath) return;
+            const col = useProjectStore.getState().columns.find(c => c.id === colId);
+            if (!col) return;
+
             // v1.15.39: anche le clip senza durata misurata (durationDecoded), una volta.
-            const pending = col.clips.filter(c => needsSilenceAnalysis(c));
-            debugLog(`${tag} load: colonna id="${colId}", ${col.clips.length} clip totali, ${pending.length} da analizzare (senza silenceCheckedV3 o senza durata misurata)`, 'info');
+            const pending = col.clips.filter(c => needsSilenceAnalysis(c, stats.get(c.path)));
+            debugLog(`${tag} load: colonna id="${colId}", ${col.clips.length} clip totali, ${pending.length} da analizzare (senza silenceCheckedV3, senza durata misurata o con il file cambiato dopo la misura)`, 'info');
             if (pending.length === 0 || !window.electron?.detectSilence) return;
 
             setCount(pending.length);
@@ -206,6 +232,8 @@ export const MainGrid: React.FC = () => {
             let optimized = 0;
             let repaired = 0;
             let durationsFixed = 0;
+            let filesChanged = 0;
+            let trimsReset = 0;
 
             const finishOne = () => {
                 processed++;
@@ -214,31 +242,56 @@ export const MainGrid: React.FC = () => {
                 if (optimized > 0) toast(t(doneToastKey, doneToastFallback, { count: optimized }), 'success');
                 if (repaired > 0) toast(t('grid.trimRepaired', 'Taglio automatico ricalcolato su {{count}} clip con il nuovo rilevatore (i tagli fatti a mano non sono stati toccati). Salva il progetto per conservarlo.', { count: repaired }), 'warning', 9000);
                 if (durationsFixed > 0) toast(t('grid.durationFixed', 'Durata corretta su {{count}} brani: il file dichiarava una durata sbagliata. Salva il progetto per conservarla.', { count: durationsFixed }), 'warning', 9000);
+                if (filesChanged > 0) toast(t('grid.fileChanged', 'Durata ricalcolata su {{count}} brani: il file sul disco è cambiato dall\'ultima analisi. Controlla i tagli e salva il progetto.', { count: filesChanged }), 'warning', 9000);
+                if (trimsReset > 0) toast(t('grid.trimsReset', 'Tagli azzerati su {{count}} clip: superavano la durata vera del file. Controllali e salva il progetto.', { count: trimsReset }), 'warning', 9000);
             };
 
             pending.forEach(clip => {
+                // v1.15.40: 'stale' = la firma salvata non è quella del file sul disco.
+                const fileChanged = durationMeasureState(clip, stats.get(clip.path)) === 'stale';
+                if (fileChanged) debugLog(`${tag}: "${clip.name}" è cambiato sul disco dopo l'ultima misura: durata da rimisurare`, 'info');
                 updateClip(colId, clip.id, { isAnalyzing: true }, { runtime: true });
                 window.electron.detectSilence(clip.path, undefined, { withLegacy: needsLegacyFingerprint(clip) }).then(result => {
                     const fresh = useProjectStore.getState().columns.find(c => c.id === colId)?.clips.find(c => c.id === clip.id);
                     if (!fresh) return; // clip rimossa nel frattempo
                     const d = decideSilenceUpdate(clip, result);
                     if (!d.patch) {
-                        updateClip(colId, clip.id, { isAnalyzing: false }, { runtime: true });
-                        debugLog(`${tag}: analisi fallita per "${clip.name}" (${result.error ?? 'errore sconosciuto'}) — riprovo al prossimo caricamento`, 'error');
+                        // v1.15.40: file cambiato e non rimisurabile → la durata salvata è di
+                        // un altro file. Si revoca: il lettore torna a quella dell'elemento
+                        // audio finché una nuova misura non riesce.
+                        updateClip(colId, clip.id, { isAnalyzing: false, ...(fileChanged ? { durationDecoded: false } : {}) }, { runtime: true });
+                        debugLog(`${tag}: analisi fallita per "${clip.name}" (${result.error ?? 'errore sconosciuto'}) — riprovo al prossimo caricamento${fileChanged ? '; durata misurata revocata (il file è cambiato)' : ''}`, 'error');
                         return;
                     }
                     // v1.15.39: durata del file sbagliata nell'intestazione → correzione vera
                     // di un dato salvato (scrittura NON runtime: il progetto va salvato).
+                    // v1.15.40: se invece è il file a essere cambiato, lo si dice a parte.
                     if (d.durationFixed) {
-                        durationsFixed++;
-                        debugLog(`${tag}: durata corretta per "${clip.name}": ${(clip.duration ?? 0).toFixed(2)}s dichiarati → ${d.patch.duration?.toFixed(2)}s misurati`, 'event');
+                        if (fileChanged) filesChanged++;
+                        else durationsFixed++;
+                        debugLog(`${tag}: durata corretta per "${clip.name}": ${(clip.duration ?? 0).toFixed(2)}s ${fileChanged ? 'del file precedente' : 'dichiarati'} → ${d.patch.duration?.toFixed(2)}s misurati`, 'event');
                     }
-                    const durationOnly = d.patch.duration !== undefined ? { duration: d.patch.duration, durationDecoded: true as const } : {};
+                    const durationOnly = d.patch.duration !== undefined
+                        ? {
+                            duration: d.patch.duration,
+                            durationDecoded: true as const,
+                            ...(d.patch.durationFileSize !== undefined && d.patch.durationFileMtimeMs !== undefined
+                                ? { durationFileSize: d.patch.durationFileSize, durationFileMtimeMs: d.patch.durationFileMtimeMs }
+                                : {}),
+                        }
+                        : {};
                     // Se l'operatore ha cambiato i tagli mentre l'analisi girava, vincono i suoi.
                     const editedMeanwhile = (fresh.trimStart ?? 0) !== (clip.trimStart ?? 0) || (fresh.trimEnd ?? 0) !== (clip.trimEnd ?? 0);
                     if (editedMeanwhile) {
-                        updateClip(colId, clip.id, { isAnalyzing: false, silenceCheckedV2: true, silenceCheckedV3: true, ...durationOnly }, { runtime: !d.durationFixed });
+                        // v1.15.40: purché stiano dentro la durata vera (altrimenti la clip finirebbe all'istante).
+                        const reset = resetImpossibleTrims(fresh.trimStart ?? 0, fresh.trimEnd ?? 0, d.patch.duration);
+                        if (reset) trimsReset++;
+                        updateClip(colId, clip.id, { isAnalyzing: false, silenceCheckedV2: true, silenceCheckedV3: true, ...durationOnly, ...(reset ?? {}) }, { runtime: !(d.durationFixed || reset) });
                         return;
+                    }
+                    if (d.trimsReset) {
+                        trimsReset++;
+                        debugLog(`${tag}: tagli azzerati per "${clip.name}": ${clip.trimStart ?? 0}s + ${clip.trimEnd ?? 0}s superavano la durata misurata (${d.patch.duration?.toFixed(2)}s)`, 'event');
                     }
                     if (d.reason === 'replacedLegacy' && d.changed) {
                         // Correzione vera di un dato salvato: scrittura NON runtime, così il
@@ -248,9 +301,9 @@ export const MainGrid: React.FC = () => {
                         debugLog(`${tag}: taglio corretto per "${clip.name}": ${clip.trimStart ?? 0}s/${clip.trimEnd ?? 0}s → ${d.patch.trimStart}s/${d.patch.trimEnd}s (il vecchio rilevatore tagliava dentro il brano)`, 'event');
                         return;
                     }
-                    updateClip(colId, clip.id, { ...d.patch, isAnalyzing: false }, { runtime: !d.durationFixed });
+                    updateClip(colId, clip.id, { ...d.patch, isAnalyzing: false }, { runtime: !(d.durationFixed || d.trimsReset) });
                     if (d.reason === 'applied' && ((d.patch.trimStart ?? 0) > 0 || (d.patch.trimEnd ?? 0) > 0)) optimized++;
-                    if (d.reason === 'keptManual') debugLog(`${tag}: "${clip.name}" ha un taglio impostato a mano (${clip.trimStart ?? 0}s/${clip.trimEnd ?? 0}s): conservato`, 'info');
+                    if (d.reason === 'keptManual' && !d.trimsReset) debugLog(`${tag}: "${clip.name}" ha un taglio impostato a mano (${clip.trimStart ?? 0}s/${clip.trimEnd ?? 0}s): conservato`, 'info');
                 }).catch((err) => {
                     updateClip(colId, clip.id, { isAnalyzing: false }, { runtime: true });
                     debugLog(`${tag}: eccezione per "${clip.name}": ${err}`, 'error');
@@ -258,8 +311,8 @@ export const MainGrid: React.FC = () => {
             });
         };
 
-        runBatch('music', setMusicAnalyzingCount, 'grid.silenceRemovedSongs', 'Silenzio rimosso automaticamente da {{count}} canzoni.');
-        runBatch('preshow', setPreshowAnalyzingCount, 'grid.silenceRemovedPreshow', 'Silenzio rimosso automaticamente da {{count}} clip PRE-SHOW.');
+        void runBatch('music', setMusicAnalyzingCount, 'grid.silenceRemovedSongs', 'Silenzio rimosso automaticamente da {{count}} canzoni.');
+        void runBatch('preshow', setPreshowAnalyzingCount, 'grid.silenceRemovedPreshow', 'Silenzio rimosso automaticamente da {{count}} clip PRE-SHOW.');
     }, [currentFilePath]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // AUTO-BPM DETECTION BATCH — colonna Music al caricamento progetto (2026-07-01)
@@ -321,12 +374,21 @@ export const MainGrid: React.FC = () => {
         const fading = new Set<string>(fadingIdsKey ? fadingIdsKey.split('|') : []);
         const musicClips = musicColumnForRemote?.clips ?? [];
         // v1.15.37: un brano in dissolvenza (mix in corso) non è più «in onda»: è in uscita
-        const music = musicClips.map(c => ({
-            id: c.id,
-            name: c.title || c.name,
-            isPlaying: active.has(c.id) && !fading.has(c.id),
-            ...(active.has(c.id) && fading.has(c.id) ? { fading: true } : {})
-        }));
+        // v1.15.40: tranne l'uscente di un passaggio ancora IN PREPARAZIONE — è marcato in
+        // uscita ma suona a volume pieno finché l'entrante non parte: per il telefono è in onda.
+        const onAir = findMixOnAir(musicClips, id => active.has(id), Array.from(fading), mixInFlightForRemote);
+        const pendingOutgoingId = mixInFlightForRemote && onAir?.id === mixInFlightForRemote.from && fading.has(onAir.id) ? onAir.id : null;
+        const music = musicClips.map(c => {
+            const leaving = active.has(c.id) && fading.has(c.id) && c.id !== pendingOutgoingId;
+            return {
+                id: c.id,
+                name: c.title || c.name,
+                isPlaying: active.has(c.id) && !leaving,
+                ...(leaving ? { fading: true } : {}),
+                // v1.15.40: il telefono mostra «FILE MANCANTE» e non manda il PLAY
+                ...(c.isMissing ? { missing: true } : {})
+            };
+        });
         const fx = (sfxColumnForRemote?.clips ?? []).map(c => ({
             id: c.id,
             name: c.title || c.name,
@@ -335,8 +397,9 @@ export const MainGrid: React.FC = () => {
             ...(c.isMissing ? { missing: true } : {})
         }));
         // v1.15.37: «PROSSIMO» sul telefono — stesso brano che sceglierebbe la regia
-        const onAir = musicClips.find(c => active.has(c.id) && !fading.has(c.id)) ?? null;
-        const next = findMixNext(musicClips, onAir?.id ?? null);
+        // v1.15.40: con un passaggio in preparazione il prossimo è il brano che sta entrando.
+        const incoming = pendingOutgoingId ? musicClips.find(c => c.id === mixInFlightForRemote?.to) ?? null : null;
+        const next = incoming ?? findMixNext(musicClips, onAir?.id ?? null);
         const nextTempo = onAir && next ? assessCompatibility(onAir, next).level !== 'red' : false;
         const mix = {
             on: mixMode,
@@ -344,7 +407,7 @@ export const MainGrid: React.FC = () => {
             ...(lastAutomix ? { last: lastAutomix.mode } : {})
         };
         window.electron.publishRemoteState({ music, fx, mix });
-    }, [musicColumnForRemote, sfxColumnForRemote, activeIdsKey, fadingIdsKey, mixMode, lastAutomix]);
+    }, [musicColumnForRemote, sfxColumnForRemote, activeIdsKey, fadingIdsKey, mixMode, lastAutomix, mixInFlightForRemote]);
 
     // Sensors
     const sensors = useSensors(

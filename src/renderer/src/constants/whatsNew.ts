@@ -11,6 +11,28 @@ export interface WhatsNewEntry {
 }
 
 export const WHATS_NEW: Record<string, WhatsNewEntry> = {
+    '1.15.40': {
+        it: [
+            'Modalità MIX: un doppio tocco o un doppio clic non fa più partire un altro brano sopra il mix. Vale per PROSSIMO dal telefono, TRANSIZIONE, START e le righe della scaletta.',
+            'Due brani lanciati a mano uno dopo l’altro nella stessa colonna: va in onda solo l’ultimo. Prima potevano suonare insieme.',
+            'Crossfade classico: se il brano successivo non parte (file illeggibile), quello in onda resta in onda. Prima sfumava nel silenzio.',
+            'Telefono: un comando arrivato in ritardo (Wi-Fi bloccato) non viene più eseguito fuori tempo; la pressione lunga su un pad manda un solo comando; i brani con file mancante sono segnalati; il doppio tocco su PLAY non annulla più il lancio.',
+            '«Auto a fine brano» si spegne chiudendo la vista MIX. Se il brano successivo non parte, prova quello dopo.',
+            'I tagli fatti a mano non vengono più sovrascritti quando una clip viene spostata in CANZONI o PRE-SHOW.',
+            'La durata misurata dei brani viene ricontrollata quando il file sul disco cambia. Alla prima apertura di ogni progetto le durate di CANZONI e PRE-SHOW vengono rimisurate una volta: salva il progetto per non ripeterlo.',
+            'Controllo Remoto: aggiornato il componente di rete, che aveva una vulnerabilità nota.',
+        ],
+        en: [
+            'MIX mode: a double tap or a double click no longer starts another track on top of the mix. This applies to NEXT from the phone, TRANSITION, START and the playlist rows.',
+            'Two tracks launched by hand one after the other in the same column: only the last one goes on air. Before, they could play together.',
+            'Classic crossfade: if the next track does not start (unreadable file), the one on air stays on air. Before, it faded into silence.',
+            'Phone: a command that arrives late (stalled Wi-Fi) is no longer carried out of time; a long press on a pad sends a single command; tracks with a missing file are marked; a double tap on PLAY no longer cancels the launch.',
+            '"Auto at end of track" turns off when the MIX view is closed. If the next track does not start, it tries the one after.',
+            'Manual trims are no longer overwritten when a clip is moved to SONGS or PRE-SHOW.',
+            'The measured duration of tracks is checked again when the file on disk changes. The first time each project is opened, the durations of SONGS and PRE-SHOW are measured again once: save the project so it is not repeated.',
+            'Remote Control: the network component, which had a known vulnerability, has been updated.',
+        ],
+    },
     '1.15.39': {
         it: [
             'Modalità MIX, «Auto a fine brano»: il mix parte sempre in tempo. Prima su alcuni brani si fermava alla fine senza mixarsi col successivo.',

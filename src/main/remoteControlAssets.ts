@@ -180,6 +180,11 @@ export const INDEX_HTML = `<!DOCTYPE html>
   .row.fading { border-color: var(--warn); }
   .row .out-tag { color: var(--warn); font-size: 12px; font-weight: 800; letter-spacing: .08em; display: block; }
   .row.fading .act { background: var(--panel-2); color: var(--tx); border: 2px solid var(--warn); }
+  /* v1.15.40: brano con file mancante. Stesse coppie di colori del pad con file
+     mancante e del pulsante disattivato, già verificate (vedi test di contrasto). */
+  .row.missing { border-style: dashed; border-color: var(--err); }
+  .row .miss-tag { color: #fca5a5; font-size: 12px; font-weight: 800; letter-spacing: .08em; display: block; }
+  .row.missing .act { background: var(--panel-2); color: var(--tx-2); border: 2px dashed var(--err); }
 
   /* v1.15.37: modalità MIX dal telefono */
   .mixbar { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
@@ -391,6 +396,10 @@ export const INDEX_HTML = `<!DOCTYPE html>
   var page = 0, layout = { cols: 1, rows: 1, per: 1, pages: 1 };
   var activeTab = recall(TAB_KEY) === 'music' ? 'music' : 'fx';
   var ACK_TIMEOUT_MS = 1500, PING_EVERY_MS = 3000, DEAD_AFTER_MS = 7000;
+  // v1.15.40: differenza fra l'orologio della regia e quello del telefono, stimata dai
+  // pong (campo st). Serve a datare i comandi: la regia scarta quelli arrivati tardi.
+  // Si aggiorna solo con risposte rapide: una risposta lenta darebbe una stima sbagliata.
+  var clockOffset = null, SYNC_MAX_RTT_MS = 600;
 
   function setPinMsg(text, cls) { pinMsg.textContent = text || ''; pinMsg.className = 'msg' + (cls ? ' ' + cls : ''); }
   function setConn(kind, text) { conn.className = 'conn ' + kind; connText.textContent = text; if (kind !== 'ok') latencyEl.textContent = ''; }
@@ -511,6 +520,12 @@ export const INDEX_HTML = `<!DOCTYPE html>
       renderMusic();
       renderMix();
     } else if (msg.type === 'ack') {
+      // v1.15.40: la regia ha scartato il comando perché arrivato tardi. Se la colpa è
+      // dell'orologio (quello del telefono è stato corretto nel frattempo) lo si
+      // rimisura subito con un ping, così il tocco successivo non fa la stessa fine.
+      if (msg.error === 'expired' && socket) {
+        try { socket.send(JSON.stringify({ type: 'ping', t: now() })); } catch (e) { /* gestito dal giro di ping */ }
+      }
       var p = pendingAcks[msg.seq];
       if (!p) return;
       clearTimeout(p.timer);
@@ -520,6 +535,7 @@ export const INDEX_HTML = `<!DOCTYPE html>
     } else if (msg.type === 'pong') {
       var rtt = Math.round(now() - (msg.t || 0));
       if (rtt >= 0 && rtt < 10000) latencyEl.textContent = rtt + ' ' + T.delay;
+      if (typeof msg.st === 'number' && rtt >= 0 && rtt < SYNC_MAX_RTT_MS) clockOffset = msg.st + rtt / 2 - Date.now();
     } else if (msg.type === 'bye') {
       if (msg.reason === 'pin-changed') {
         dropSocket(socket); socket = null; stopPing(); failAllPending(); clearRetry();
@@ -594,6 +610,10 @@ export const INDEX_HTML = `<!DOCTYPE html>
     var mySeq = seq;
     var msg = { type: 'command', name: name, seq: mySeq };
     if (clipId) msg.clipId = clipId;
+    // v1.15.40: ora di invio secondo l'orologio della regia. Un comando rimasto in
+    // coda (Wi-Fi bloccato) e arrivato tardi viene scartato invece di partire fuori
+    // tempo, dopo che qui è già comparso «NON ARRIVATO».
+    if (clockOffset !== null) msg.at = Math.round(Date.now() + clockOffset);
     try { socket.send(JSON.stringify(msg)); } catch (e) { lostConnection(); if (onFail) onFail('disconnected'); return false; }
     pendingAcks[mySeq] = {
       onOk: onOk, onFail: onFail,
@@ -620,12 +640,27 @@ export const INDEX_HTML = `<!DOCTYPE html>
   // Gesto immediato: pointerdown (dito, penna, mouse sinistro). Il click arriva
   // da solo con tastiera e lettori di schermo: lo si usa SOLO se non è stato
   // preceduto da un pointerdown sullo stesso elemento (niente doppio comando).
+  // v1.15.40: il click che segue una pressione va scartato A QUALUNQUE DISTANZA.
+  // Prima bastava tenere il dito giù più di 0,8 s perché al rilascio il click
+  // contasse come secondo comando: l'effetto partiva e si fermava. Ora la pressione
+  // lascia un segno (downHandled) che il click consuma; il segno si toglie poco dopo
+  // il rilascio, anche se il click non arriva (dito scivolato fuori dal pad).
   function onPress(el, handler) {
-    var lastDown = 0;
+    var lastDown = 0, downHandled = false, clearTimer = null;
+    // Il rilascio si ascolta sul documento: il dito (o il mouse) può staccarsi fuori dal pad.
+    var upEvents = window.PointerEvent ? ['pointerup', 'pointercancel'] : ['touchend', 'touchcancel', 'mouseup'];
+    function release() {
+      upEvents.forEach(function (n) { document.removeEventListener(n, release, true); });
+      if (clearTimer) clearTimeout(clearTimer);
+      clearTimer = setTimeout(function () { downHandled = false; clearTimer = null; }, 400);
+    }
     function press(ev) {
       if (ev.type === 'pointerdown' && ev.pointerType === 'mouse' && ev.button !== 0) return;
       if (ev.cancelable) ev.preventDefault();
       lastDown = Date.now();
+      downHandled = true;
+      if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+      upEvents.forEach(function (n) { document.addEventListener(n, release, true); });
       handler(ev);
     }
     if (window.PointerEvent) el.addEventListener('pointerdown', press);
@@ -634,7 +669,7 @@ export const INDEX_HTML = `<!DOCTYPE html>
       el.addEventListener('mousedown', function (ev) { if (Date.now() - lastDown > 800) press(ev); });
     }
     el.addEventListener('click', function (ev) {
-      if (Date.now() - lastDown < 800) { ev.preventDefault(); return; }
+      if (downHandled || Date.now() - lastDown < 800) { downHandled = false; ev.preventDefault(); return; }
       handler(ev);
     });
   }
@@ -843,8 +878,11 @@ export const INDEX_HTML = `<!DOCTYPE html>
     var playLabel = mixState.on && somethingOnAir ? T.mixRow : T.play;
     musicState.forEach(function (clip) {
       var active = clip.isPlaying || clip.fading;
+      // v1.15.40: brano con file mancante. Prima il PLAY veniva confermato dalla
+      // regia e restava muto: ora la riga lo dice e il tocco non manda nulla.
+      var missing = !!clip.missing && !active;
       var row = document.createElement('div');
-      row.className = 'row' + (clip.isPlaying ? ' live' : '') + (clip.fading ? ' fading' : '');
+      row.className = 'row' + (clip.isPlaying ? ' live' : '') + (clip.fading ? ' fading' : '') + (missing ? ' missing' : '');
       var label = document.createElement('div');
       label.className = 'name';
       label.textContent = clip.name; // textContent: mai innerHTML
@@ -853,13 +891,25 @@ export const INDEX_HTML = `<!DOCTYPE html>
         tag.className = clip.fading ? 'out-tag' : 'live-tag';
         tag.textContent = clip.fading ? T.fadingTag : '▶ ' + T.live;
         label.appendChild(tag);
+      } else if (missing) {
+        var missTag = document.createElement('span');
+        missTag.className = 'miss-tag';
+        missTag.textContent = T.missing;
+        label.appendChild(missTag);
       }
       var btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'act';
       btn.textContent = active ? T.stop : playLabel;
-      btn.setAttribute('aria-label', (active ? T.stop : playLabel).replace(/^[^A-Z]+/, '').replace(/[^A-Z]+$/, '') + ' ' + clip.name);
+      btn.setAttribute('aria-label', (active ? T.stop : playLabel).replace(/^[^A-Z]+/, '').replace(/[^A-Z]+$/, '') + ' ' + clip.name + (missing ? ', ' + T.missing.toLowerCase() : ''));
+      if (missing) btn.setAttribute('aria-disabled', 'true');
       btn.addEventListener('click', function () {
+        if (missing) {
+          vibrate([40, 60, 40]);
+          row.classList.add('failed');
+          setTimeout(function () { row.classList.remove('failed'); }, 1600);
+          return;
+        }
         vibrate(12);
         sendCommand(active ? 'stopClip' : 'playClip', clip.id, null, function () {
           vibrate([40, 60, 40]);

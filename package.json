@@ -1,6 +1,6 @@
 {
   "name": "runtime-live-machine-pro",
-  "version": "1.15.39",
+  "version": "1.15.40",
   "description": "Professional Broadcast Audio Architecture",
   "homepage": "https://github.com/Pitz72/RRLMP",
   "repository": {
@@ -45,7 +45,7 @@
     "react-i18next": "^16.5.4",
     "tailwind-merge": "^2.2.0",
     "uuid": "^9.0.1",
-    "ws": "^8.21.0",
+    "ws": "^8.23.2",
     "zustand": "^4.5.0"
   },
   "devDependencies": {
@@ -69,6 +69,6 @@
     "vitest": "^2.1.9"
   },
   "overrides": {
-    "js-yaml": "^4.3.0"
+    "js-yaml": "^4.3.3"
   }
 }

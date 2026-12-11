@@ -12,6 +12,7 @@ import { setMainLanguage, tMain } from './i18nMain';
 import { mediaUrlToFilePath } from './mediaPath';
 import { detectExistingUserData, consumeWhatsNew } from './whatsNew';
 import { planArchiveNames } from './archivePlan';
+import { readFileSignature } from './fileSignature';
 
 // v1.15.34 — schermata «Novità» (whatsNew.ts). Le tracce di un utente esistente
 // vanno lette ADESSO, prima che la finestra crei il proprio localStorage: dopo,
@@ -392,6 +393,20 @@ ipcMain.handle('detect-smart-cues', async (_event, filePath: string) => {
     return withConcurrencyLimit('detect-smart-cues', 2, () =>
         withIpcTimeout(AudioProcessor.detectSmartCues(filePath), 50_000, 'detect-smart-cues')
     ).catch((err: Error) => ({ success: false, error: err.message }));
+});
+
+// v1.15.40 — firma (dimensione e data di modifica) dei file audio di un progetto.
+// Il renderer la confronta con quella salvata insieme alla durata misurata: se il
+// file è cambiato, la durata va rimisurata (vedi fileSignature.ts). I file non
+// leggibili sono semplicemente assenti dalla risposta.
+ipcMain.handle('stat-files', async (_event, paths: unknown) => {
+    const list = Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string' && p !== '') : [];
+    const stats: Array<{ path: string; size: number; mtimeMs: number }> = [];
+    await Promise.all(list.map(async (p) => {
+        const sig = await readFileSignature(p);
+        if (sig) stats.push({ path: p, size: sig.size, mtimeMs: sig.mtimeMs });
+    }));
+    return { stats };
 });
 
 ipcMain.handle('check-files-exist', async (_event, paths: unknown) => {

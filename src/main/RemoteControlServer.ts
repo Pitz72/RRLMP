@@ -60,6 +60,11 @@ const ICON_PATH = join(__dirname, '../../build/icon.png');
  *  viene rifiutato anche se il client lo invia autenticato. */
 export type RemoteCommandName = 'stopAll' | 'playClip' | 'stopClip' | 'fxTrigger' | 'stopAllFx' | 'mixNext' | 'mixOn' | 'mixOff';
 // v1.15.37: mixNext (PROSSIMO col mix), mixOn/mixOff (modalità MIX) — senza clipId
+/** v1.15.40 — età massima di un comando (vedi il gestore dei comandi). Sta sotto i
+ *  1500 ms dopo i quali la pagina dichiara il comando «non arrivato»: ciò che la
+ *  pagina ha dato per perso non viene eseguito. */
+export const COMMAND_MAX_AGE_MS = 1200;
+
 const ALLOWED_COMMANDS: ReadonlySet<string> = new Set<RemoteCommandName>(['stopAll', 'playClip', 'stopClip', 'fxTrigger', 'stopAllFx', 'mixNext', 'mixOn', 'mixOff']);
 
 export interface RemoteControlHandlers {
@@ -290,7 +295,12 @@ function validateTarget(name: RemoteCommandName, clipId: string | undefined): st
         return null;
     }
     // playClip / stopClip: colonna Music
-    return state.music.some((c) => c.id === clipId) ? null : 'unknown-clip';
+    const track = state.music.find((c) => c.id === clipId);
+    if (!track) return 'unknown-clip';
+    // v1.15.40: PLAY su un brano con file mancante → rifiutato (prima veniva confermato
+    // e in regia non partiva nulla). Fermare resta sempre possibile.
+    if (name === 'playClip' && track.missing) return 'file-missing';
+    return null;
 }
 
 /**
@@ -424,7 +434,9 @@ export function startRemoteControlServer(h: RemoteControlHandlers, pin?: string,
 
             if (m.type === 'ping') {
                 // la pagina misura il giro completo e si accorge di un collegamento morto
-                sendJson(ws, { type: 'pong', t: typeof m.t === 'number' ? m.t : 0 });
+                // v1.15.40: `st` = orologio della regia. La pagina lo usa per datare i
+                // comandi (campo `at`), così uno arrivato in ritardo si può scartare.
+                sendJson(ws, { type: 'pong', t: typeof m.t === 'number' ? m.t : 0, st: Date.now() });
                 return;
             }
 
@@ -439,6 +451,20 @@ export function startRemoteControlServer(h: RemoteControlHandlers, pin?: string,
                 const error = validateTarget(name as RemoteCommandName, clipId);
                 if (error) {
                     sendJson(ws, { type: 'ack', seq, name, clipId, ok: false, error });
+                    return;
+                }
+                // v1.15.40 (audit 2026-12-11) — COMANDO SCADUTO. Con il Wi-Fi che si
+                // blocca un tocco può restare in coda nel telefono e arrivare secondi dopo,
+                // quando la pagina lo ha già dato per «NON ARRIVATO» e l'operatore ha
+                // fatto altro: un effetto o un cambio brano fuori tempo, in onda. La
+                // pagina data ogni comando con l'orologio della regia (`at`, stimato dai
+                // pong): se è più vecchio della soglia non si esegue. Un comando senza
+                // `at` (pagina non ancora sincronizzata, o di una versione precedente)
+                // passa come prima.
+                const at = typeof m.at === 'number' && Number.isFinite(m.at) ? m.at : undefined;
+                if (at !== undefined && Date.now() - at > COMMAND_MAX_AGE_MS) {
+                    logger.info(`[RemoteControlServer] Comando ${name} scartato: arrivato con ${Math.round(Date.now() - at)} ms di ritardo`);
+                    sendJson(ws, { type: 'ack', seq, name, clipId, ok: false, error: 'expired' });
                     return;
                 }
                 // Prima si inoltra (è la cosa che deve succedere SUBITO), poi si risponde.

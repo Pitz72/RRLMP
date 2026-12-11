@@ -83,6 +83,16 @@ describe('StreamPlayer — durata misurata contro durata dichiarata dal file', (
         expect(p.getDuration()).toBe(240);
     });
 
+    it('v1.15.40: una misura revocata in modo esplicito riporta alla durata dell\'elemento; un aggiornamento parziale no', () => {
+        const { p } = playerWithHeaderDuration(240);
+        p.updateSettings(baciami);
+        expect(p.getDuration()).toBeCloseTo(101.703, 3);
+        p.updateSettings({ id: 'b', fadeOut: 1000 } as unknown as AudioClip);   // senza il campo: la misura resta
+        expect(p.getDuration()).toBeCloseTo(101.703, 3);
+        p.updateSettings({ id: 'b', durationDecoded: false } as unknown as AudioClip); // file cambiato, non rimisurabile
+        expect(p.getDuration()).toBe(240);
+    });
+
     it('la dissolvenza finale parte alla fine VERA del brano (prima: mai, troncamento secco)', () => {
         const { p, seek } = playerWithHeaderDuration(321.067);
         p.updateSettings(baciami);

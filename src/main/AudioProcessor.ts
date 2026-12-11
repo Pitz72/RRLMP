@@ -7,6 +7,7 @@ import { computeEnergyEnvelope, estimateBpmFromEnvelope, estimateBeatOffsetSec, 
 import { PeakAccumulator, reduceToBars, WAVEFORM_SAMPLE_RATE } from './waveformPeaks';
 import { BlockLevelAccumulator, computeEdgeTrim, parseSilenceRegions, pickSmartCues, TRIM_SAMPLE_RATE, TRIM_CHANNELS, type BlockLevels } from './silenceTrim';
 import { tMain } from './i18nMain';
+import { readFileSignature, sameFileSignature } from './fileSignature';
 
 /** Esito di detectSilence (contratto IPC `detect-silence`). */
 export interface DetectSilenceResult {
@@ -20,6 +21,11 @@ export interface DetectSilenceResult {
         contentStartSec?: number;
         contentEndSec?: number;
         durationSec?: number;
+        /** v1.15.40 — firma del file misurato (dimensione e data di modifica, vedi
+         *  fileSignature.ts). Il renderer la salva accanto alla durata: se al
+         *  caricamento successivo il file non è più quello, la durata si rimisura. */
+        fileSize?: number;
+        fileMtimeMs?: number;
         /** Solo con options.withLegacy: ciò che il rilevatore fino alla 1.15.37 produrrebbe
          *  oggi sullo stesso file (null se allora falliva). Serve a riconoscere, nei progetti
          *  salvati, i tagli automatici da ricalcolare rispetto a quelli fatti a mano. */
@@ -397,6 +403,9 @@ export class AudioProcessor {
         return { success: false, error: tMain('err.fileNotFound') };
     }
 
+    // v1.15.40: firma del file PRIMA della decodifica (vedi il controllo dopo).
+    const signatureBefore = await readFileSignature(filePath);
+
     type Decoded = { ok: true; levels: BlockLevels } | { ok: false; error: string };
     const decoded = await new Promise<Decoded>((resolve) => {
         try {
@@ -430,7 +439,13 @@ export class AudioProcessor {
                 const levels = acc.finalize();
                 // Un file illeggibile non deve mai diventare «nessun silenzio»: esito
                 // fallito, così il renderer lo ritenta al caricamento successivo.
-                if (levels.durationSec <= 0) {
+                // v1.15.40: vale anche per una decodifica INTERROTTA (processo ucciso,
+                // errore di lettura a metà file, disco scollegato). Prima bastava aver
+                // decodificato qualcosa: la durata parziale veniva salvata come «misurata»
+                // e creduta per sempre. Un file troncato ma leggibile fino in fondo esce
+                // comunque con codice 0 (verificato con FLAC e MP3 troncati): quello
+                // resta un esito valido, ed è il caso dei FLAC con intestazione falsa.
+                if (levels.durationSec <= 0 || code !== 0) {
                     const lastLine = stderrData.trim().split(/\r?\n/).pop();
                     return finish({ ok: false, error: lastLine || `ffmpeg exit ${code}` });
                 }
@@ -442,6 +457,16 @@ export class AudioProcessor {
     });
 
     if (!decoded.ok) return { success: false, error: decoded.error };
+
+    // v1.15.40: se dimensione o data del file sono cambiate DURANTE la decodifica il
+    // file era in scrittura (copia in corso, esportazione da un altro programma):
+    // ciò che è stato misurato non è il file finito. Esito fallito, si ritenta al
+    // caricamento successivo. Senza firma (stat non riuscita) il controllo si salta.
+    const signatureAfter = await readFileSignature(filePath);
+    if (signatureBefore && signatureAfter && !sameFileSignature(signatureBefore, signatureAfter)) {
+        return { success: false, error: 'file modificato durante l\'analisi (copia in corso?)' };
+    }
+    const signature = signatureBefore && signatureAfter ? signatureAfter : null;
 
     const r = computeEdgeTrim(decoded.levels, overrideThresholdDb);
     if (r.allSilent) return { success: false, error: tMain('err.allSilence') };
@@ -460,6 +485,7 @@ export class AudioProcessor {
             contentStartSec: r.contentStartSec,
             contentEndSec: r.contentEndSec,
             durationSec: r.durationSec,
+            ...(signature ? { fileSize: signature.size, fileMtimeMs: signature.mtimeMs } : {}),
             ...(legacy !== undefined ? { legacy } : {}),
         },
     };

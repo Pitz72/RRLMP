@@ -33,6 +33,7 @@ if (import.meta.env.DEV && !w.electron) {
         onRemoteCommand: cleanup,
         publishRemoteState: noop,
         checkFilesExist: async (paths: string[]) => paths.map((p) => ({ path: p, exists: true })),
+        statFiles: async () => ({ stats: [] }),
         restoreDefaultSfx: async () => [],
         saveProject: async () => ({ success: false }),
         loadProject: async () => ({ success: false }),

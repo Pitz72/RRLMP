@@ -14,6 +14,9 @@ export interface RemoteClipState {
     isPlaying: boolean;
     /** v1.15.37: brano Music in uscita durante un mix. */
     fading?: boolean;
+    /** File audio non trovato: la voce è visibile ma non suona. Dalla 1.15.40 vale
+     *  anche per i brani Music (prima il telefono confermava un PLAY che restava muto). */
+    missing?: boolean;
 }
 
 /** v1.15.37 — modalità MIX vista dal telefono. */
@@ -30,8 +33,6 @@ export interface RemoteMixState {
 export interface RemoteFxState extends RemoteClipState {
     /** Colore del pad (#rrggbb), solo se assegnato dall'utente. */
     color?: string;
-    /** File audio non trovato: il pad è visibile ma non suona. */
-    missing?: boolean;
 }
 
 export interface RemoteState {
@@ -60,6 +61,12 @@ export function sanitizeRemoteClipState(input: unknown): RemoteClipState[] {
         if (!base) continue;
         // v1.15.37: in uscita durante un mix (mai insieme a «in onda»)
         if ((item as Record<string, unknown>).fading === true && !base.isPlaying) base.fading = true;
+        // v1.15.40: file mancante (un file mancante non può essere in onda né in uscita)
+        if ((item as Record<string, unknown>).missing === true) {
+            base.missing = true;
+            base.isPlaying = false;
+            delete base.fading;
+        }
         out.push(base);
     }
     return out;

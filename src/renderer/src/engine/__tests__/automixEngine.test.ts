@@ -170,7 +170,7 @@ describe('assessCompatibility (indicatore C1)', () => {
 // v1.15.37 — passaggi rapidi (classifica veloce, medley): il brano in onda può
 // suonare a un rate diverso da 1 perché è appena entrato con un mix.
 // ---------------------------------------------------------------------------
-import { incomingSeekForPhase, findMixNext } from '../automixEngine';
+import { incomingSeekForPhase, findMixNext, findMixOnAir } from '../automixEngine';
 
 describe('planTransition — tempo UDITO dell\'uscente (v1.15.37)', () => {
     const beat = (bpm: number, beatOffsetSec = 0.2) => ({ bpm, beatOffsetSec, bpmConfidence: 0.8, beatGridScore: 4 });
@@ -284,6 +284,31 @@ describe('findMixNext', () => {
     });
     it('brano in onda non in scaletta → null', () => {
         expect(findMixNext(list, 'zzz')).toBeNull();
+    });
+});
+
+// v1.15.40 — chi è «in onda» ai fini del mix, anche mentre l'entrante si carica.
+describe('findMixOnAir', () => {
+    const list = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+    const active = (...ids: string[]) => (id: string) => ids.includes(id);
+
+    it('il brano attivo e non in uscita', () => {
+        expect(findMixOnAir(list, active('a', 'b'), ['a'], null)?.id).toBe('b');
+    });
+    it('nulla in onda', () => {
+        expect(findMixOnAir(list, active(), [], null)).toBeNull();
+    });
+    it('passaggio in preparazione: in onda resta l\'uscente, non «nessuno»', () => {
+        expect(findMixOnAir(list, active('a'), ['a'], { from: 'a', to: 'b' })?.id).toBe('a');
+    });
+    it('senza passaggio in preparazione un brano che sta solo uscendo non è in onda', () => {
+        expect(findMixOnAir(list, active('a'), ['a'], null)).toBeNull();
+    });
+    it('uscente già fermato durante il caricamento: nessuno in onda', () => {
+        expect(findMixOnAir(list, active(), [], { from: 'a', to: 'b' })).toBeNull();
+    });
+    it('a entrante partito vince lui', () => {
+        expect(findMixOnAir(list, active('a', 'b'), ['a'], { from: 'a', to: 'b' })?.id).toBe('b');
     });
 });
 

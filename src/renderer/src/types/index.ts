@@ -36,8 +36,8 @@ export interface RemoteControlStatus {
 
 /** v1.15.37 — stato pubblicato verso il telefono: colonna Music + pad FX. */
 export interface RemotePublishedState {
-    /** `fading`: brano in uscita durante un mix (v1.15.37). */
-    music: Array<{ id: string; name: string; isPlaying: boolean; fading?: boolean }>;
+    /** `fading`: brano in uscita durante un mix (v1.15.37). `missing`: file non trovato (v1.15.40). */
+    music: Array<{ id: string; name: string; isPlaying: boolean; fading?: boolean; missing?: boolean }>;
     fx: Array<{ id: string; name: string; isPlaying: boolean; color?: string; missing?: boolean }>;
     /** v1.15.37 — modalità MIX: accesa?, prossimo brano e come ci si arriverà, esito dell'ultimo mix. */
     mix?: {
@@ -71,7 +71,7 @@ declare global {
             getAudioMetadata: (filePath: string) => Promise<{success: boolean, data?: unknown, error?: string}>;
             measureLoudness: (filePath: string) => Promise<{success: boolean, data?: {integratedLufs: number}, error?: string}>;
             getWaveformData: (filePath: string) => Promise<{success: boolean, data?: number[], error?: string}>;
-            detectSilence: (filePath: string, thresholdDb?: number, options?: { withLegacy?: boolean }) => Promise<{success: boolean, data?: {trimStart: number, trimEnd: number, noSilence?: boolean, thresholdUsed?: number, contentStartSec?: number, contentEndSec?: number, durationSec?: number, legacy?: {trimStart: number, trimEnd: number} | null}, error?: string}>;
+            detectSilence: (filePath: string, thresholdDb?: number, options?: { withLegacy?: boolean }) => Promise<{success: boolean, data?: {trimStart: number, trimEnd: number, noSilence?: boolean, thresholdUsed?: number, contentStartSec?: number, contentEndSec?: number, durationSec?: number, fileSize?: number, fileMtimeMs?: number, legacy?: {trimStart: number, trimEnd: number} | null}, error?: string}>;
             detectSmartCues: (filePath: string) => Promise<{success: boolean, data?: {introCue: number, outroCue: number}, error?: string}>;
             // 2026-07-01 — BPM Detection automatica (rilevamento + persistenza)
             detectBpm: (filePath: string) => Promise<{success: boolean, data?: {bpm: number, confidence: number, detected: boolean, beatOffsetSec?: number, gridScore?: number}, error?: string}>;
@@ -89,6 +89,9 @@ declare global {
             remoteControlQr?: (text: string) => Promise<RemoteQrMatrix | null>;
             onRemoteControlClients?: (callback: (data: { count: number }) => void) => () => void;
             checkFilesExist: (paths: string[]) => Promise<{ missing: string[] }>;
+            /** v1.15.40 — dimensione e data di modifica dei file leggibili tra quelli
+             *  chiesti (gli altri mancano dalla risposta). Vedi durationMeasureState. */
+            statFiles?: (paths: string[]) => Promise<{ stats: Array<{ path: string; size: number; mtimeMs: number }> }>;
             restoreDefaultSfx: () => Promise<{ success: boolean; sounds?: Array<{ title: string; path: string }>; error?: string }>;
             saveProject: (content: string) => Promise<{ success: boolean; filePath?: string; error?: string }>;
             loadProject: () => Promise<{ success: boolean; data?: string; filePath?: string; error?: string }>;
@@ -179,6 +182,12 @@ export interface AudioClip {
      *  veri) e FFmpeg/Chromium la riportano tale e quale: con questo campo il lettore usa
      *  la durata misurata per fine brano, dissolvenza finale, taglio e mix automatico. */
     durationDecoded?: boolean;
+    /** v1.15.40 — firma del file su cui `duration` è stata misurata: dimensione in byte
+     *  e data di modifica in millisecondi. Al caricamento del progetto si confronta con
+     *  il file sul disco: se non coincide (file sostituito, o misurato mentre era in
+     *  copia) la durata viene rimisurata invece di essere creduta per sempre. */
+    durationFileSize?: number;
+    durationFileMtimeMs?: number;
     /** Current playback position in seconds */
     currentTime: number;
 
