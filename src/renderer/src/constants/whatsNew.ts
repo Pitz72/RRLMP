@@ -11,6 +11,16 @@ export interface WhatsNewEntry {
 }
 
 export const WHATS_NEW: Record<string, WhatsNewEntry> = {
+    '1.15.41': {
+        it: [
+            'Aggiornamento su Windows: dopo «Riavvia e installa» il programma si chiude sempre. In un caso restava in memoria senza finestra e l’installazione si fermava su «non può essere chiuso».',
+            'L’installatore ora chiude da sé un programma rimasto aperto o bloccato, senza chiederti di farlo a mano.',
+        ],
+        en: [
+            'Updating on Windows: after "Restart and install" the program always closes. In one case it stayed in memory without a window and the installation stopped on "cannot be closed".',
+            'The installer now closes by itself a program left open or stuck, without asking you to do it by hand.',
+        ],
+    },
     '1.15.40': {
         it: [
             'Modalità MIX: un doppio tocco o un doppio clic non fa più partire un altro brano sopra il mix. Vale per PROSSIMO dal telefono, TRANSIZIONE, START e le righe della scaletta.',

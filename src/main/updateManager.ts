@@ -198,10 +198,41 @@ export async function downloadUpdate(): Promise<void> {
     }
 }
 
-export function quitAndInstall(): void {
-    if (lastAvailable?.canAutoInstall) {
-        autoUpdater.quitAndInstall();
+/** Esito di quitAndInstall: dice al chiamante chi deve chiudere il programma. */
+export type InstallLaunch =
+    | 'launched'   // installatore partito: tocca al chiamante uscire (Windows, v1.15.41)
+    | 'quitting'   // la libreria ha già programmato la chiusura (percorso storico)
+    | 'none';      // nulla da installare, o installatore non partito: il programma resta aperto
+
+/**
+ * Lancia l'installatore dell'aggiornamento scaricato.
+ *
+ * v1.15.41 — su Windows si usa `install()` di electron-updater invece di
+ * `quitAndInstall()`: lancia l'installatore con gli stessi argomenti ma NON programma
+ * `app.quit()`. L'uscita la fa index.ts con updateExit.ts, senza passare dallo
+ * spegnimento ordinato che l'11/12/2026 si è bloccato lasciando il programma in
+ * memoria. Così si sa anche se l'installatore è partito davvero: prima, se non
+ * partiva, il programma si chiudeva lo stesso.
+ *
+ * Fuori da Windows (AppImage) resta il percorso di sempre: lì l'aggiornamento
+ * sostituisce il file e rilancia il programma, e non ha mai dato problemi.
+ */
+export function quitAndInstall(): InstallLaunch {
+    if (!lastAvailable?.canAutoInstall) return 'none';
+    if (process.platform === 'win32') {
+        // `install` è pubblico in BaseUpdater (NsisUpdater), ma non nel tipo AppUpdater esportato.
+        const updater = autoUpdater as unknown as {
+            install?: (isSilent?: boolean, isForceRunAfter?: boolean) => boolean;
+            autoRunAppAfterInstall?: boolean;
+        };
+        if (typeof updater.install === 'function') {
+            // Stessi argomenti che quitAndInstall() passerebbe: non silenzioso, riavvio dopo l'installazione.
+            const launched = updater.install(false, updater.autoRunAppAfterInstall !== false);
+            return launched ? 'launched' : 'none';
+        }
     }
+    autoUpdater.quitAndInstall();
+    return 'quitting';
 }
 
 // Chiamata una sola volta da app.whenReady(). Il getter (anziché un riferimento

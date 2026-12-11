@@ -8,6 +8,7 @@ import { startRemoteControlServer, stopRemoteControlServer, getRemoteControlStat
 import { buildQrMatrix } from './qrMatrix';
 import { readMainSettings, updateMainSettings } from './mainSettings';
 import { initUpdateManager, checkForUpdates, downloadUpdate, quitAndInstall } from './updateManager';
+import { exitForUpdate } from './updateExit';
 import { setMainLanguage, tMain } from './i18nMain';
 import { mediaUrlToFilePath } from './mediaPath';
 import { detectExistingUserData, consumeWhatsNew } from './whatsNew';
@@ -129,6 +130,11 @@ let pendingOpenFilePath: string | null = null;
 // Questo flag salta l'handshake in quel solo caso: la scelta di riavviare è già
 // una conferma esplicita, non serve un secondo prompt.
 let quittingForUpdate = false;
+// v1.15.41: uscita per aggiornamento gestita da updateExit.ts (Windows). Mentre è
+// in corso, 'window-all-closed' NON deve chiamare app.quit(): lo spegnimento
+// ordinato è proprio ciò che l'11/12/2026 si è bloccato lasciando il programma in
+// memoria senza finestra. L'uscita arriva dal timer di exitForUpdate.
+let exitingForUpdate = false;
 
 // macOS: app.on('open-file') deve essere registrato PRIMA di app.whenReady()
 // altrimenti l'evento viene perso se il file è aperto mentre l'app non è ancora avviata
@@ -1167,10 +1173,36 @@ ipcMain.handle('download-update', async () => {
 });
 
 ipcMain.handle('quit-and-install', () => {
+    // Prima lancia l'installer (electron-updater lo spawna in modo sincrono).
+    const outcome = quitAndInstall();
+    // v1.15.41: se l'installatore non è partito (nessun aggiornamento scaricato,
+    // richiesta doppia) il programma resta aperto. Prima si chiudeva lo stesso.
+    if (outcome === 'none') return { success: false };
     quittingForUpdate = true;
-    // Prima lancia l'installer (electron-updater lo spawna in modo sincrono e
-    // programma un app.quit() differito).
-    quitAndInstall();
+    if (outcome === 'launched') {
+        // v1.15.41 (Windows): l'uscita è nostra e non passa da app.quit(). Vedi updateExit.ts.
+        exitingForUpdate = true;
+        exitForUpdate({
+            flushStorage: () => session.defaultSession.flushStorageData(),
+            cleanup: () => {
+                AudioProcessor.cancelAllConversions();
+                stopRemoteControlServer();
+            },
+            closeWindows: () => {
+                for (const w of BrowserWindow.getAllWindows()) {
+                    if (!w.isDestroyed()) w.destroy();
+                }
+            },
+            // Su Windows SIGKILL = TerminateProcess sul proprio processo: nessuna chiusura
+            // ordinata che possa bloccarsi. I processi figli escono da soli.
+            killSelf: () => { process.kill(process.pid, 'SIGKILL'); },
+            fallbackExit: () => app.exit(0),
+            setTimer: (fn, ms) => setTimeout(fn, ms),
+            log: (message) => logger.warn(message),
+        });
+        return { success: true };
+    }
+    // Percorso storico (fuori da Windows): electron-updater ha programmato app.quit().
     // v1.15.10 — FIX il vero motivo per cui l'app restava aperta dietro l'installer:
     // il flag 'quittingForUpdate' (v1.15.8) salta solo l'handshake dell'handler 'close',
     // ma il renderer ha ANCHE un listener 'beforeunload' (protezione modifiche non
@@ -1538,6 +1570,7 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+    if (exitingForUpdate) return; // v1.15.41: l'uscita arriva da exitForUpdate, non da app.quit()
     if (process.platform !== 'darwin') {
         app.quit();
     }
